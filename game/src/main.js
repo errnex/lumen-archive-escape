@@ -1,409 +1,112 @@
-// main.js — browser shell for The Lumen Archive.
-// Owns the canvas, the clock, pointer/keyboard routing, autosave and
-// sound triggers. All rules live in state.js / puzzles.js; all drawing
-// lives in render.js / modals.js.
+// The Lumen Archive II - boot, input (mouse + keyboard), WebAudio beeps,
+// localStorage save/resume, timer, and deterministic screenshot presets (?shot=).
+(function () {
+  const L = window.Lumen;
+  const D = L.DATA, E = L.ENGINE;
+  const WORDS = ['OWL', 'LUX', 'SUN', 'ARG', 'LEO', 'EOS', 'MOON', 'STAR', 'DAWN', 'KEY'];
+  let state = E.createState('story');
+  const ui = { entry: '', overlay: null, wordIndex: 6 };
+  let audio = null;
 
-import { SoundBank } from './audio.js';
-import { attachKeyboard, attachPointer } from './input.js';
-import { createModal, drawModal, modalButtons, modalClick, modalKey } from './modals.js';
-import { ENDINGS, ITEMS, ROOMS } from './puzzles.js';
-import { VIEW, hotspotAt } from './rooms.js';
-import {
-  COLORS, drawItemIcon, drawScene, fillRR, hudButtons, inventorySlotRect,
-  roomTabRect, text, INVENTORY_SLOTS,
-} from './render.js';
-import { shotPreset } from './shots.js';
-import {
-  attemptPuzzle, clearStorage, combineItems, createState, currentPuzzle,
-  goToRoom, loadFromStorage, objectiveText, pushLog, requestHint, runSummary,
-  saveToStorage, selectItem, tickTimer,
-} from './state.js';
-
-const params = new URLSearchParams(location.search);
-const seed = Number(params.get('seed') ?? 1) || 1;
-const shot = Number(params.get('shot') ?? 0) || 0;
-
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const sound = new SoundBank();
-
-let state;
-let modal = null;
-const ui = {
-  t: 0,
-  hoverHotspot: null,
-  hoverButton: null,
-  hoverSlot: -1,
-  hoverModalButton: null,
-  soundOn: true,
-  savedFlash: false,
-  hintPuzzleId: null,
-  modal: null,
-};
-
-if (shot >= 1 && shot <= 6) {
-  const preset = shotPreset(shot, seed);
-  state = preset.state;
-  modal = preset.modal;
-  ui.t = 2.4; // fixed animation phase: deterministic screenshots
-} else {
-  const saved = loadFromStorage(localStorage);
-  if (saved && !saved.ending && saved.solved.length > 0) {
-    state = saved;
-    pushLog(state, 'Welcome back. The tide kept your place.');
-  } else {
-    state = createState(seed);
-    modal = createModal('intro', state);
+  function beep(freq, ms) {
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = freq; o.type = 'sine';
+      g.gain.setValueAtTime(0.12, audio.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + ms / 1000);
+      o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + ms / 1000);
+    } catch (e) { /* sound is optional */ }
   }
-}
-ui.modal = modal;
 
-function setModal(next) {
-  modal = next;
-  ui.modal = next;
-  ui.hoverModalButton = null;
-}
+  function save() { try { localStorage.setItem('lumen-archive-ii', JSON.stringify(state)); } catch (e) {} }
+  function load() {
+    try {
+      const raw = localStorage.getItem('lumen-archive-ii');
+      if (raw) { state = Object.assign(E.createState('story'), JSON.parse(raw)); return true; }
+    } catch (e) {}
+    return false;
+  }
+  function draw() { L.RENDER.renderAll(state, ui); }
+  function resetEntryForStep() {
+    const step = E.currentStep(state);
+    const lock = state.patrolLock ? D.LOCKS.find((l) => l.id === state.patrolLock)
+      : step && step.lockId ? D.LOCKS.find((l) => l.id === step.lockId) : null;
+    ui.entry = !lock ? '' : lock.type === 'lever tumbler' ? '000'
+      : (lock.type === 'symbol rotor' || lock.type === 'cipher wheel') ? WORDS[ui.wordIndex] : '0';
+    if (lock && lock.type === 'keypad') ui.entry = '';
+  }
+  function act(fn) { fn(); resetEntryForStep(); save(); draw(); }
 
-function autosave() {
-  if (shot) return;
-  if (saveToStorage(state, localStorage)) {
-    ui.savedFlash = true;
-    setTimeout(() => { ui.savedFlash = false; }, 1600);
+  function tryCurrent() {
+    const before = Object.keys(state.solved).length;
+    const r = E.attemptStep(state, ui.entry);
+    beep(r.ok ? 880 : 180, r.ok ? 160 : 260);
+    if (r.ok && Object.keys(state.solved).length > before) setTimeout(() => beep(1320, 160), 140);
+    resetEntryForStep(); save(); draw();
   }
-}
 
-function announce() {
-  if (statusEl) {
-    statusEl.textContent = `${ROOMS[state.roomIndex].name}. ${objectiveText(state)} `
-      + `${state.solved.length} puzzles solved.`;
-  }
-}
+  document.addEventListener('click', (ev) => {
+    const t = ev.target.closest('button');
+    if (!t) return;
+    if (t.dataset.mode) act(() => { state = E.createState(t.dataset.mode); ui.overlay = null; });
+    else if (t.dataset.hot) act(() => { E.inspectHotspot(state, t.dataset.hot); beep(660, 70); });
+    else if (t.dataset.combine) act(() => { E.tryCombine(state, t.dataset.combine); beep(990, 120); });
+    else if (t.dataset.key !== undefined) { ui.entry = t.dataset.key === 'C' ? '' : (ui.entry + t.dataset.key).slice(0, 6); beep(520, 50); draw(); }
+    else if (t.dataset.lever !== undefined) {
+      const a = ui.entry.split(''); a[+t.dataset.lever] = a[+t.dataset.lever] === '1' ? '0' : '1';
+      ui.entry = a.join(''); beep(440, 60); draw();
+    } else if (t.dataset.cycle) { ui.wordIndex = (ui.wordIndex + (+t.dataset.cycle) + WORDS.length) % WORDS.length; ui.entry = WORDS[ui.wordIndex]; beep(580, 60); draw(); }
+    else if (t.dataset.delta) { ui.entry = String(Math.max(0, (parseInt(ui.entry, 10) || 0) + (+t.dataset.delta))); beep(500, 50); draw(); }
+    else if (t.dataset.act === 'try') tryCurrent();
+    else if (t.dataset.act === 'hint') act(() => { E.useHint(state); ui.overlay = 'feats'; });
+    else if (t.dataset.act === 'map') { ui.overlay = ui.overlay === 'map' ? null : 'map'; draw(); }
+    else if (t.dataset.act === 'feats') { ui.overlay = ui.overlay === 'feats' ? null : 'feats'; draw(); }
+    else if (t.dataset.act === 'close') { ui.overlay = null; draw(); }
+    else if (t.dataset.act === 'save') { save(); state.message = 'Saved. Reload the page and your progress resumes.'; draw(); }
+    else if (t.dataset.act === 'restart') act(() => { state = E.createState(state.mode); ui.overlay = null; });
+  });
 
-function afterSolve(result) {
-  if (!result.ok) {
-    sound.denied();
-    return;
-  }
-  if (result.ending) {
-    sound.success();
-    sound.bell(3);
-  } else if (result.puzzle?.id === 'clock_hands') {
-    sound.bell(7);
-    sound.unlock();
-  } else if (result.puzzle?.id === 'drain_key') {
-    sound.splash();
-    sound.success();
-  } else if (result.puzzle?.id === 'fuse_rewire') {
-    sound.spark();
-    sound.success();
-  } else if (result.puzzle?.id === 'radio_word') {
-    sound.radioStatic();
-    sound.success();
-  } else {
-    sound.unlock();
-    sound.success();
-  }
-  autosave();
-  announce();
-  // Opening the final door flows straight into the ledger choice.
-  if (result.puzzle?.id === 'final_door' && !state.ending) {
-    setModal(createModal('ending', state));
-  }
-}
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') tryCurrent();
+    else if (/^[0-9]$/.test(ev.key)) { ui.entry = (ui.entry === '0' ? ev.key : ui.entry + ev.key).slice(0, 6); draw(); }
+    else if (ev.key === 'Backspace') { ui.entry = ui.entry.slice(0, -1); draw(); }
+    else if (ev.key.toLowerCase() === 'h') act(() => { E.useHint(state); ui.overlay = 'feats'; });
+    else if (ev.key.toLowerCase() === 'm') { ui.overlay = ui.overlay === 'map' ? null : 'map'; draw(); }
+    else if (ev.key === 'Escape') { ui.overlay = null; draw(); }
+  });
 
-function openHint() {
-  const puzzle = currentPuzzle(state);
-  if (!puzzle) {
-    pushLog(state, 'No puzzle remains. Escape!');
-    return;
-  }
-  ui.hintPuzzleId = puzzle.id;
-  if ((state.hintTier[puzzle.id] ?? 0) === 0) requestHint(state);
-  setModal(createModal('hint', state));
-  sound.click();
-}
+  setInterval(() => { if (!ui.shot) { E.tick(state, 1); draw(); } }, 1000);
 
-function handleModalAction(action) {
-  if (!action) return;
-  if (action.type === 'close') {
-    setModal(null);
-    sound.click();
-    return;
-  }
-  if (action.type === 'hint') {
-    requestHint(state);
-    sound.click();
-    autosave();
-    return;
-  }
-  if (action.type === 'update') {
-    if (action.sound === 'key') sound.keyBeep(action.digit ?? 0);
-    else if (action.sound === 'click') sound.click();
-    return;
-  }
-  if (action.type === 'submit') {
-    const result = attemptPuzzle(state, action.puzzle, action.payload);
-    if (result.ok) {
-      setModal(null);
-      afterSolve(result);
-    } else {
-      if (modal) modal.message = result.message;
-      sound.denied();
+  // Deterministic screenshot presets: real engine play, no faked state.
+  function solveSteps(n) {
+    for (let i = 0; i < n; i++) {
+      E.tryAllCombines(state);
+      const step = E.currentStep(state);
+      if (!step) break;
+      const lock = step.lockId ? D.LOCKS.find((l) => l.id === step.lockId) : null;
+      E.attemptStep(state, lock ? lock.code : '');
     }
   }
-}
-
-function clickInventorySlot(index) {
-  const itemId = state.inventory[index];
-  if (!itemId) return;
-  sound.ensure();
-  sound.startRain();
-  const selected = state.selectedItem;
-  if (selected && selected !== itemId) {
-    const result = combineItems(state, selected, itemId);
-    if (result.ok) {
-      sound.success();
-      autosave();
-      announce();
-      return;
-    }
-    // Not a combo: fall through and select the newly clicked item instead.
-    selectItem(state, itemId);
-    state.selectedItem = itemId;
-    sound.click();
-    return;
+  function wrongCode(code) {
+    const step = E.currentStep(state);
+    if (step && step.lockId) E.attemptStep(state, code);
   }
-  selectItem(state, itemId);
-  if (state.selectedItem) pushLog(state, `${ITEMS[itemId].name} — ${ITEMS[itemId].desc}`);
-  sound.click();
-}
-
-function clickHotspot(hotspot) {
-  sound.ensure();
-  sound.startRain();
-  if (hotspot.modal) {
-    // Guard rails: some modals only make sense with their clue/item.
-    const guards = {
-      keypad: ['painting_digits', 'A four-digit keypad. You need a year first — examine the painting.'],
-      books: ['diary_riddle', 'Four coloured books. You need an order — the diary knows it.'],
-      clock: ['wall_safe', 'The great clock is unwound. You need its winding key first.'],
-      fuse: ['vent_note', 'Crossed wires. Guessing could fry the tower — find the diagram first.'],
-      radio: ['fuse_rewire', 'The radio is dead. It needs tower power first.'],
-      dial: ['radio_word', 'Coloured glass, but in what order? Listen to the radio first.'],
-      door: ['color_dial', 'Keypad and symbol dial. Something is still missing — light the lens.'],
-    };
-    const guard = guards[hotspot.modal];
-    if (guard && !state.solved.includes(guard[0])) {
-      pushLog(state, guard[1]);
-      sound.denied();
-      return;
-    }
-    setModal(createModal(hotspot.modal, state));
-    sound.click();
-    return;
-  }
-  if (hotspot.itemPuzzle) {
-    const result = attemptPuzzle(
-      state, hotspot.itemPuzzle, undefined, state.selectedItem ?? '__none__',
-    );
-    if (result.ok && !result.already) afterSolve(result);
-    else if (!result.ok) sound.denied();
-    else pushLog(state, hotspot.inspect);
-    return;
-  }
-  if (hotspot.puzzle) {
-    const result = attemptPuzzle(state, hotspot.puzzle);
-    if (result.ok && !result.already) afterSolve(result);
-    else if (!result.ok) sound.denied();
-    else pushLog(state, hotspot.inspect);
-    return;
-  }
-  pushLog(state, hotspot.inspect);
-  sound.click();
-}
-
-function onDown(x, y) {
-  if (state.ending) {
-    // Ending overlay: one big play-again button.
-    if (x >= 470 && x <= 810 && y >= 500 && y <= 560) restart();
-    return;
-  }
-  if (modal) {
-    handleModalAction(modalClick(modal, x, y));
-    return;
-  }
-  for (const btn of hudButtons()) {
-    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
-      if (btn.id === 'hint') openHint();
-      if (btn.id === 'pause') { state.paused = !state.paused; sound.click(); }
-      if (btn.id === 'sound') { ui.soundOn = sound.toggle(); }
-      if (btn.id === 'save') { autosave(); pushLog(state, 'Progress saved.'); sound.click(); }
-      return;
-    }
-  }
-  for (let i = 0; i < ROOMS.length; i += 1) {
-    const r = roomTabRect(i);
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
-      if (goToRoom(state, i)) { sound.click(); autosave(); announce(); }
-      else sound.denied();
-      return;
-    }
-  }
-  for (let i = 0; i < INVENTORY_SLOTS; i += 1) {
-    const r = inventorySlotRect(i);
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
-      clickInventorySlot(i);
-      return;
-    }
-  }
-  const hotspot = hotspotAt(ROOMS[state.roomIndex].id, state, x, y);
-  if (hotspot) clickHotspot(hotspot);
-}
-
-function onMove(x, y) {
-  ui.hoverButton = null;
-  ui.hoverSlot = -1;
-  ui.hoverModalButton = null;
-  ui.hoverHotspot = null;
-  if (modal) {
-    const btn = modalButtons(modal).find(
-      (b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h,
-    );
-    ui.hoverModalButton = btn?.id ?? null;
-    canvas.style.cursor = btn ? 'pointer' : 'default';
-    return;
-  }
-  for (const btn of hudButtons()) {
-    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
-      ui.hoverButton = btn.id;
-    }
-  }
-  for (let i = 0; i < INVENTORY_SLOTS; i += 1) {
-    const r = inventorySlotRect(i);
-    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) ui.hoverSlot = i;
-  }
-  ui.hoverHotspot = hotspotAt(ROOMS[state.roomIndex].id, state, x, y);
-  canvas.style.cursor = (ui.hoverHotspot || ui.hoverButton || ui.hoverSlot >= 0)
-    ? 'pointer' : 'default';
-}
-
-function restart() {
-  clearStorage(localStorage);
-  state = createState(seed);
-  setModal(createModal('intro', state));
-  autosave();
-  announce();
-}
-
-function onAction(action) {
-  if (state.ending) {
-    if (action.type === 'confirm' || action.type === 'escape') restart();
-    return;
-  }
-  if (modal) {
-    if (action.type === 'escape') { setModal(null); return; }
-    if (action.type === 'hint' && modal.kind !== 'hint') { openHint(); return; }
-    handleModalAction(modalKey(modal, action));
-    return;
-  }
-  switch (action.type) {
-    case 'room':
-      if (goToRoom(state, action.index)) { autosave(); announce(); }
-      else sound.denied();
-      break;
-    case 'roomDelta': {
-      let next = state.roomIndex + action.delta;
-      while (next >= 0 && next < ROOMS.length) {
-        if (goToRoom(state, next)) { autosave(); announce(); break; }
-        next += action.delta;
-      }
-      break;
-    }
-    case 'hint': openHint(); break;
-    case 'cycleItem': {
-      if (!state.inventory.length) break;
-      const idx = state.inventory.indexOf(state.selectedItem);
-      state.selectedItem = state.inventory[(idx + 1) % state.inventory.length];
-      pushLog(state, `Selected: ${ITEMS[state.selectedItem].name}`);
-      sound.click();
-      break;
-    }
-    case 'pause': state.paused = !state.paused; sound.click(); break;
-    case 'sound': ui.soundOn = sound.toggle(); break;
-    case 'save': autosave(); pushLog(state, 'Progress saved.'); break;
-    default: break;
-  }
-}
-
-attachPointer(canvas, { onDown, onMove, onLeave: () => onMove(-10, -10) });
-attachKeyboard({ onAction });
-window.addEventListener('keydown', (event) => {
-  if ((event.key === 'n' || event.key === 'N') && !shot) restart();
-});
-
-// ------------------------------------------------------------------- sizing
-
-function resize() {
-  const scale = Math.min(window.innerWidth / VIEW.width, window.innerHeight / VIEW.height);
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(VIEW.width * scale * dpr);
-  canvas.height = Math.round(VIEW.height * scale * dpr);
-  canvas.style.width = `${VIEW.width * scale}px`;
-  canvas.style.height = `${VIEW.height * scale}px`;
-  ctx.setTransform(canvas.width / VIEW.width, 0, 0, canvas.height / VIEW.height, 0, 0);
-}
-window.addEventListener('resize', resize);
-resize();
-
-// -------------------------------------------------------------------- loop
-
-function drawEndingOverlay() {
-  const ending = ENDINGS[state.ending];
-  const summary = runSummary(state);
-  ctx.fillStyle = 'rgba(5,10,17,0.72)';
-  ctx.fillRect(0, VIEW.sceneY, VIEW.width, VIEW.sceneH);
-  fillRR(ctx, 290, 120, 700, 452, 20, '#182635', COLORS.brass);
-  drawItemIcon(ctx, 'tide_ledger', 640, 196, 84);
-  text(ctx, ending.title, 640, 262, 38, COLORS.paper, 'center', 900);
-  const words = ending.text.split(' ');
-  const lines = [];
-  let line = '';
-  for (const word of words) {
-    if ((line + word).length > 62 && line) { lines.push(line); line = word; }
-    else line = line ? `${line} ${word}` : word;
-  }
-  if (line) lines.push(line);
-  lines.forEach((l, i) => text(ctx, l, 640, 306 + i * 26, 17, COLORS.muted, 'center', 600));
-  const statsY = 306 + lines.length * 26 + 18;
-  text(ctx,
-    `Puzzles ${summary.puzzlesSolved}/${summary.puzzlesTotal} · Rooms ${summary.roomsUnlocked}/5`
-    + ` · Hints ${summary.hintsUsed} · Time left ${Math.floor(summary.secondsLeft / 60)}:`
-    + `${String(summary.secondsLeft % 60).padStart(2, '0')}`,
-    640, statsY, 16.5, '#ffe9a8', 'center', 800);
-  fillRR(ctx, 470, 500, 340, 60, 14, '#6e5416', COLORS.brass);
-  text(ctx, '↻ PLAY AGAIN (N)', 640, 531, 20, '#ffe9a8', 'center', 900);
-}
-
-let last = performance.now();
-let saveTimer = 0;
-function frame(now) {
-  const dt = Math.min(0.1, (now - last) / 1000);
-  last = now;
-  if (!shot) {
-    ui.t += dt;
-    if (!modal || modal.kind === 'hint') {
-      // Timer runs during play and hint-reading, not inside lock panels
-      // or the intro — thinking time at a lock is free, wandering is not.
-      if (!modal || modal.kind === 'hint') tickTimer(state, dt);
-    }
-    saveTimer += dt;
-    if (saveTimer > 5) { saveTimer = 0; autosave(); }
-  }
-  drawScene(ctx, state, ui);
-  if (modal && !state.ending) drawModal(ctx, modal, state, ui);
-  if (state.ending) drawEndingOverlay();
-  requestAnimationFrame(frame);
-}
-announce();
-requestAnimationFrame(frame);
+  const shot = new URLSearchParams(location.search).get('shot');
+  if (shot) {
+    ui.shot = shot;
+    state = E.createState(shot === 'cover' ? 'passplay' : 'story');
+    if (shot === 'cover') {          // mid-game room 3: HUD, inventory, open locks, ledger
+      solveSteps(14); wrongCode('999'); E.useHint(state); state.seconds = 754;
+      state.message = 'Room 3/6 · 14/36 puzzles · combine strip ready · every wrong code is logged below.';
+    } else if (shot === 'map') { solveSteps(17); ui.overlay = 'map'; }
+    else if (shot === 'ledger') {     // lock mid-failure: ledger + alarm + dimmed lights
+      solveSteps(8); wrongCode('4719'); wrongCode('4719'); wrongCode('0001'); wrongCode('1234');
+    } else if (shot === 'hints') { solveSteps(20); E.useHint(state); ui.overlay = 'feats'; }
+    resetEntryForStep();
+  } else if (!load()) {
+    state = E.createState('story');
+    resetEntryForStep();
+  } else resetEntryForStep();
+  draw();
+})();
