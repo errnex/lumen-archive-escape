@@ -1,572 +1,203 @@
-// The Lumen Archive — browser shell: canvas, input, HUD, lock overlays, sound,
-// save. All rules live in engine.js; all content in data.js; all art in art.js.
-//
-// The screen stays quiet on purpose: seven HUD elements (timer, room + progress
-// dots, one objective line, hint, pause, sound, save dot), an 8-slot inventory
-// bar, and an examine log of at most three short lines. Everything else is room.
-
-import { ROOMS, STEPS, itemById, roomById } from './data.js';
-import {
-  newGame, currentStep, progress, noticeStamp, actOnTarget, combine,
-  submitLock, chooseEnding, nextHint, tick, serialize, restore,
-} from './engine.js';
-import { W, H, HOTSPOTS, drawScene } from './art.js';
-
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-canvas.width = W; canvas.height = H;
-
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot'); // cover | clock | beam | ending (screenshot presets)
-
-let s = newGame();
-let screen = 'title';            // title | play | ending
-let paused = false;
-let overlay = null;              // keypad | book-order | dial-safe | mirror-beam | weight-balance | choice
-let selected = null;             // selected inventory item id
-let hover = null;                // hovered hotspot
-let log = [];                    // max 3 short lines
-let flickerUntil = 0;
-let savedAt = 0;
-let soundOn = true;
-let keypadEntry = '';
-let bookSeq = [];
-let dial = [0, 0];
-let beamAngle = 30;
-let weightsOn = [];
-let tabIndex = -1;
-
-// ---- screenshot presets: real states, frozen mid-story ----------------------
-function applyShot(name) {
-  s = newGame(); s.started = true; screen = 'play';
-  if (name === 'cover') {
-    // Room I, four puzzles solved, keypad next, three items carried.
-    s.step = 4; s.room = 'reading';
-    s.inventory = ['brass-key', 'lit-candle', 'magnifier'];
-    s.secondsLeft = 17 * 60 + 42;
-    hover = HOTSPOTS.reading.find((h) => h.target === 'keypad');
-    log = ['Candle lit. Your shadow now has company.'];
-  } else if (name === 'clock') {
-    s.step = 12; s.room = 'clock';
-    s.inventory = ['lit-candle', 'magnifier', 'mended-page', 'oiled-crank'];
-    s.secondsLeft = 12 * 60 + 5;
-    hover = HOTSPOTS.clock.find((h) => h.target === 'safe');
-    log = ['The hands shudder to 11:47 — a safe clicks awake.'];
-  } else if (name === 'beam') {
-    s.step = 15; s.room = 'mirror';
-    s.inventory = ['lit-candle', 'polished-mirror', 'prism'];
-    s.secondsLeft = 8 * 60 + 31;
-    hover = HOTSPOTS.mirror.find((h) => h.target === 'mirror-stand');
-    log = ['Polished. It holds the lamplight like a held breath.'];
-  } else if (name === 'ending') {
-    s.step = 20; s.room = 'vault';
-    s.inventory = ['lit-candle', 'star-lens', 'twin-keys'];
-    s.secondsLeft = 4 * 60 + 18;
-    overlay = 'choice';
-    log = ['Two locks, one turning. Dawn is on the other side.'];
-  }
+import{ROOMS,ITEMS,PUZZLES,ENDINGS,createState,attempt,combine,useHint,chooseEnding,nextPuzzle,roomUnlocked,serialize,deserialize,puzzleById}from"./logic.js";
+const cv=document.getElementById("game"),ctx=cv.getContext("2d");
+const W=1280,H=720,shot=new URLSearchParams(location.search).get("shot");
+let S=createState(),modal=null,input=null,selected=null,toast="",toastT=0,buttons=[];
+const item=id=>ITEMS.find(i=>i.id===id);
+function stage(n,room,secs){S=createState();S.solved=PUZZLES.slice(0,n).map(p=>p.id);
+ S.inventory=[...new Set(PUZZLES.slice(0,n).map(p=>p.gives).filter(Boolean))];
+ for(const r of["lit-torch","oiled-gear","grapple","brine","beam-lens","key-on-string","magnet-string","magnetic-grapple"]){
+  const rec={ "lit-torch":["torch","battery"],"oiled-gear":["oil-can","gear"],"grapple":["rope","hook"],"brine":["salt","water-flask"],
+   "beam-lens":["lit-torch","lens"],"key-on-string":["brass-key","string"],"magnet-string":["string","magnet"],"magnetic-grapple":["grapple","magnet"]}[r];
+  if(rec.every(x=>S.inventory.includes(x))&&n>=5)S.inventory.push(r);}
+ S.room=room;S.secondsLeft=secs;}
+if(shot==="cover")stage(4,1,2304); else if(shot==="clock")stage(8,2,1980);
+else if(shot==="mirror")stage(14,3,1512); else if(shot==="ending")stage(24,5,754);
+else{const saved=deserialize(localStorage.getItem("lumen-keeper")||"");if(saved)S=saved;}
+function save(){if(!shot)try{localStorage.setItem("lumen-keeper",serialize(S));}catch{}}
+const rr=(x,y,w,h,r=14)=>{ctx.beginPath();ctx.roundRect(x,y,w,h,r);};
+const fill=(c,x,y,w,h,r=0)=>{ctx.fillStyle=c;if(r){rr(x,y,w,h,r);ctx.fill();}else ctx.fillRect(x,y,w,h);};
+const circ=(c,x,y,r)=>{ctx.fillStyle=c;ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();};
+function txt(t,x,y,size=20,c="#fff",align="center",bold=true){ctx.fillStyle=c;ctx.font=`${bold?800:500} ${size}px system-ui,sans-serif`;ctx.textAlign=align;ctx.textBaseline="middle";ctx.fillText(t,x,y);}
+function btn(x,y,w,h,label,fn,bg="#2b1c10",fg="#ffe9c4",size=20){buttons.push({x,y,w,h,fn});fill(bg,x,y,w,h,12);ctx.strokeStyle="#c98a3d";ctx.lineWidth=2;rr(x,y,w,h,12);ctx.stroke();txt(label,x+w/2,y+h/2,size,fg);}
+function glow(x,y,r,c="rgba(255,190,80,.35)"){const g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,c);g.addColorStop(1,"rgba(0,0,0,0)");ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();}
+const HOT={1:[[1090,235],[780,455],[440,475],[1090,435],[640,245]],
+2:[[300,260],[560,240],[820,260],[1040,240],[640,470]],
+3:[[300,300],[560,470],[800,270],[1040,300],[640,430]],
+4:[[300,280],[580,250],[830,450],[1060,280],[640,470]],
+5:[[300,450],[520,280],[760,280],[1010,450]]};
+function badge(x,y,p,big=false){const done=S.solved.includes(p.id),nxt=nextPuzzle(S),active=nxt&&nxt.id===p.id;
+ const r=(big||active)?34:24;if(active){glow(x,y,90,"rgba(255,200,60,.55)");ctx.strokeStyle="#ffd34d";ctx.lineWidth=5;ctx.beginPath();ctx.arc(x,y,r+10+Math.sin(Date.now()/300)*3,0,7);ctx.stroke();}
+ circ(done?"#22c55e":active?"#f59e0b":"#574433",x,y,r);ctx.strokeStyle="#fff7e0";ctx.lineWidth=3;ctx.stroke();
+ txt(done?"✓":active?"🔓":"🔒",x,y+1,big?34:24,"#fff");
+ buttons.push({x:x-r-8,y:y-r-8,w:2*r+16,h:2*r+16,fn:()=>openPuzzle(p)});}
+function keeper(x,y,s=1){ctx.save();ctx.translate(x,y);ctx.scale(s,s);glow(0,-40,110,"rgba(255,180,80,.30)");
+ circ("#f2c49b",0,-72,20);fill("#263238",-24,-98,48,14,6);fill("#7c2d3e",-24,-52,48,86,18);fill("#f2b04a",-24,-58,48,12,6); // coat+scarf
+ ctx.strokeStyle="#7c2d3e";ctx.lineWidth=13;ctx.lineCap="round";ctx.beginPath();ctx.moveTo(18,-38);ctx.lineTo(52,-8);ctx.stroke();
+ circ("#ffd97a",58,-2,10);glow(58,-2,46,"rgba(255,210,110,.7)");ctx.restore();}
+function books(x,y,w,h){const cols=["#e11d48","#2563eb","#16a34a","#f59e0b","#7c3aed","#0891b2","#db2777","#65a30d"];
+ let bx=x;for(let i=0;bx<x+w-24;i++){const bw=22+(i*13)%18;fill(cols[i%8],bx,y+(i*7)%10,bw,h-(i*7)%10,3);fill("rgba(255,255,255,.75)",bx+4,y+14,bw-8,5,2);bx+=bw+4;}}
+function room1(){ // warm reading room — cover
+ const g=ctx.createLinearGradient(0,64,0,620);g.addColorStop(0,"#5a3418");g.addColorStop(1,"#2e1a0c");ctx.fillStyle=g;ctx.fillRect(0,64,W,556);
+ fill("#3d2210",0,520,W,100);for(let i=0;i<14;i++)fill(i%2?"#472913":"#3a2010",i*96,520,94,100);
+ // storm window left
+ fill("#7c4a21",70,105,270,330,10);const wg=ctx.createLinearGradient(0,115,0,425);wg.addColorStop(0,"#164e7e");wg.addColorStop(1,"#0a2c4a");ctx.fillStyle=wg;rr(86,121,238,298,6);ctx.fill();
+ circ("#e8f2ff",262,168,26);ctx.strokeStyle="rgba(190,225,255,.75)";ctx.lineWidth=3;
+ for(let i=0;i<26;i++){const x=100+(i*47)%210,y=135+(i*61)%260;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-9,y+24);ctx.stroke();}
+ ctx.strokeStyle="#7c4a21";ctx.lineWidth=10;ctx.beginPath();ctx.moveTo(205,121);ctx.lineTo(205,419);ctx.moveTo(86,270);ctx.lineTo(324,270);ctx.stroke();
+ // waves
+ ctx.fillStyle="#0e5a7a";ctx.beginPath();ctx.moveTo(86,380);for(let x=86;x<=324;x+=20)ctx.lineTo(x,372+Math.sin(x/24)*12);ctx.lineTo(324,419);ctx.lineTo(86,419);ctx.fill();
+ // painting lighthouse center (focal)
+ glow(640,250,330,"rgba(255,190,90,.34)");fill("#8a5a24",462,92,356,318,8);fill("#f5c86b",474,104,332,294,4);
+ const pg=ctx.createLinearGradient(0,110,0,392);pg.addColorStop(0,"#f7b267");pg.addColorStop(.55,"#c95d63");pg.addColorStop(1,"#274b73");ctx.fillStyle=pg;ctx.fillRect(486,116,308,270);
+ circ("#ffe9a8",640,168,34); // sun/lamp
+ ctx.fillStyle="rgba(255,240,170,.85)";ctx.beginPath();ctx.moveTo(640,168);ctx.lineTo(500,120);ctx.lineTo(500,215);ctx.fill();
+ ctx.beginPath();ctx.moveTo(640,168);ctx.lineTo(786,118);ctx.lineTo(786,218);ctx.fill();
+ for(let i=0;i<5;i++)fill(i%2?"#fff3d6":"#d64545",600,196+i*34,80,34,3);fill("#263238",592,178,96,20,4);
+ ctx.fillStyle="#1d3a5f";ctx.beginPath();ctx.moveTo(486,340);for(let x=486;x<=794;x+=24)ctx.lineTo(x,332+Math.sin(x/28)*10);ctx.lineTo(794,386);ctx.lineTo(486,386);ctx.fill();
+ // bookshelf saturated right + 4 labelled books
+ fill("#4a2a12",936,88,308,432,10);fill("#2e1a0c",952,104,276,400,6);
+ books(962,118,256,104);fill("#6b3f1a",952,230,276,12);
+ const lab=[["SEA","#e11d48"],["STAR","#2563eb"],["TIDE","#16a34a"],["MOON","#f59e0b"]];
+ lab.forEach(([t,c],i)=>{const x=972+i*62;fill(c,x,252,52,118,5);fill("#fff7e0",x+7,272,38,34,3);txt(t,x+26,289,11,"#332211");txt(["⚓","★","●","☾"][i],x+26,332,26,"#fff");});
+ fill("#6b3f1a",952,378,276,12);books(962,398,256,92);
+ // desk + green lamp
+ fill("#6b3f1a",252,470,390,26,6);fill("#4a2a12",276,496,28,86);fill("#4a2a12",588,496,28,86);
+ fill("#fff3d6",440,438,130,34,3);txt("★ ☾ ⚓ ●",505,455,22,"#7c2d12");
+ ctx.strokeStyle="#1f2937";ctx.lineWidth=8;ctx.beginPath();ctx.moveTo(345,470);ctx.lineTo(345,392);ctx.lineTo(385,368);ctx.stroke();
+ ctx.fillStyle="#16a34a";ctx.beginPath();ctx.moveTo(351,368);ctx.lineTo(425,368);ctx.lineTo(407,330);ctx.lineTo(369,330);ctx.fill();glow(388,382,120,"rgba(120,255,170,.35)");
+ keeper(205,500,1.05);
+ // cabinet + gold padlock + keypad OPEN
+ fill("#5a3418",664,420,252,162,10);ctx.strokeStyle="#c98a3d";ctx.lineWidth=4;rr(680,436,100,130,8);ctx.stroke();rr(796,436,100,130,8);ctx.stroke();
+ fill("#111827",806,438,84,104,10);fill("#22c55e",816,448,64,34,6);txt("OPEN",848,466,19,"#052e16");
+ for(let r=0;r<3;r++)for(let c=0;c<3;c++)circ("#374151",828+c*20,498+r*16,6);
+ ctx.strokeStyle="#f5c542";ctx.lineWidth=9;ctx.beginPath();ctx.arc(728,496,17,Math.PI,0);ctx.stroke();fill("#f5c542",703,496,50,44,8);circ("#7c4a03",728,514,7);fill("#7c4a03",725,514,6,13,3); // gold padlock
+ // rug
+ ctx.fillStyle="#9f2436";ctx.beginPath();ctx.ellipse(640,598,300,30,0,0,7);ctx.fill();
+ ctx.strokeStyle="#f5c86b";ctx.lineWidth=5;ctx.beginPath();ctx.ellipse(640,598,262,22,0,0,7);ctx.stroke();
+ badge(1090,235,puzzleById(1),true);badge(848,400,puzzleById(2),true);
+ badge(505,475,puzzleById(3));badge(1090,435,puzzleById(4));badge(640,245,puzzleById(5),true);
 }
-if (shot) applyShot(shot);
-
-// ---- tiny sound: clicks, a chime, a lamp-buzz. No audio files. --------------
-let audio = null;
-function tone(freq, dur = 0.12, type = 'sine', gain = 0.05, when = 0) {
-  if (!soundOn) return;
-  try {
-    audio ??= new (window.AudioContext || window.webkitAudioContext)();
-    const t0 = audio.currentTime + when;
-    const osc = audio.createOscillator(), g = audio.createGain();
-    osc.type = type; osc.frequency.value = freq;
-    g.gain.setValueAtTime(gain, t0);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(g).connect(audio.destination);
-    osc.start(t0); osc.stop(t0 + dur);
-  } catch { /* silence is also a sound */ }
-}
-const sndClick = () => tone(620, 0.06, 'triangle', 0.03);
-const sndSolve = () => { tone(523, 0.18); tone(784, 0.24, 'sine', 0.05, 0.1); };
-const sndWrong = () => tone(96, 0.35, 'sawtooth', 0.035);
-
-// ---- save / log --------------------------------------------------------------
-function save() {
-  if (shot) return;
-  try { localStorage.setItem('lumen-archive-save', serialize(s)); savedAt = performance.now(); }
-  catch { /* private mode: play on without saving */ }
-}
-function say(line) {
-  if (!line) return;
-  log = [...log, line].slice(-3);
-  statusEl.textContent = line;
-}
-function after(result) {
-  if (!result) return;
-  say(result.line);
-  if (result.wrong) { flickerUntil = performance.now() + 1100; sndWrong(); }
-  else if (result.ok) { sndSolve(); selected = null; overlay = null; }
-  if (result.ending) screen = 'ending';
-  save();
-}
-
-// ---- drawing helpers ---------------------------------------------------------
-function rr(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-function box(x, y, w, h, fillStyle, r = 8) {
-  ctx.fillStyle = fillStyle; rr(x, y, w, h, r); ctx.fill();
-}
-function txt(str, x, y, size, colour = '#f3e5c8', align = 'center', weight = '600', style = '') {
-  ctx.fillStyle = colour;
-  ctx.font = `${style} ${weight} ${size}px Georgia, 'Times New Roman', serif`;
-  ctx.textAlign = align; ctx.textBaseline = 'middle';
-  ctx.fillText(str, x, y);
-}
-function wrap(str, x, y, maxW, size, colour, lh = size * 1.35, align = 'center') {
-  ctx.font = `600 ${size}px Georgia, serif`;
-  const words = str.split(' '); const lines = []; let line = '';
-  for (const w of words) {
-    if (ctx.measureText(`${line} ${w}`).width > maxW && line) { lines.push(line); line = w; }
-    else line = line ? `${line} ${w}` : w;
-  }
-  if (line) lines.push(line);
-  lines.forEach((l, i) => txt(l, x, y + i * lh, size, colour, align));
-  return lines.length * lh;
-}
-const mmss = (sec) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-
-// ---- HUD: exactly seven elements ---------------------------------------------
-const hudButtons = [
-  { id: 'hint', label: 'Hint', x: 1018, y: 10, w: 74, h: 38 },
-  { id: 'pause', label: '❚❚', x: 1100, y: 10, w: 46, h: 38 },
-  { id: 'sound', label: '♪', x: 1154, y: 10, w: 46, h: 38 },
-];
-function drawHud(t) {
-  const bar = ctx.createLinearGradient(0, 0, 0, 58);
-  bar.addColorStop(0, '#2c1a0c'); bar.addColorStop(1, '#1d1108');
-  box(0, 0, W, 58, bar, 0);
-  ctx.fillStyle = 'rgba(217,164,65,0.55)'; ctx.fillRect(0, 57, W, 1.5);
-  const room = roomById(s.room);
-  txt(`${room.numeral} · ${room.name}`, 22, 22, 20, '#f3e5c8', 'left', '700');
-  // progress dots: one per puzzle, filled as solved
-  for (let i = 0; i < STEPS.length; i++) {
-    ctx.fillStyle = i < progress(s) ? '#ffb84d' : 'rgba(243,229,200,0.28)';
-    ctx.beginPath(); ctx.arc(26 + i * 13, 45, 3.6, 0, 7); ctx.fill();
-  }
-  txt(`${progress(s)}/${STEPS.length}`, 26 + STEPS.length * 13 + 6, 45, 14, '#cbb98a', 'left');
-  // objective, one line, centre
-  const step = currentStep(s);
-  const objective = screen === 'ending' ? 'Out, before the storm finished its sentence.'
-    : step ? step.objective : '';
-  ctx.font = 'italic 600 19px Georgia, serif';
-  const shown = ctx.measureText(objective).width > 560
-    ? `${objective.slice(0, 58)}…` : objective;
-  txt(shown, 640, 29, 19, '#ffe2ae', 'center', '600', 'italic');
-  // timer + save dot + buttons
-  txt(mmss(Math.max(0, s.secondsLeft)), 958, 29, 24,
-    s.secondsLeft < 120 ? '#ff9a7a' : '#f3e5c8', 'center', '700');
-  const fresh = performance.now() - savedAt < 2600;
-  ctx.fillStyle = fresh ? '#8fd18a' : 'rgba(243,229,200,0.35)';
-  ctx.beginPath(); ctx.arc(1004, 29, 5, 0, 7); ctx.fill();
-  for (const b of hudButtons) {
-    box(b.x, b.y, b.w, b.h, 'rgba(217,164,65,0.16)', 8);
-    ctx.strokeStyle = 'rgba(217,164,65,0.6)'; ctx.lineWidth = 1.5;
-    rr(b.x, b.y, b.w, b.h, 8); ctx.stroke();
-    const label = b.id === 'sound' && !soundOn ? '✕' : b.id === 'pause' && paused ? '▶' : b.label;
-    txt(label, b.x + b.w / 2, b.y + b.h / 2 + 1, 17, '#f3e5c8', 'center', '700');
-  }
-  void t;
-}
-
-// ---- inventory bar: 8 slots, drawn icons, labels; log at the right -----------
-const SLOT = { x: 22, y: 626, w: 84, h: 80, gap: 10 };
-function drawItemIcon(glyph, hue, x, y, s2 = 1) {
-  ctx.save(); ctx.translate(x, y); ctx.scale(s2, s2);
-  ctx.strokeStyle = hue; ctx.fillStyle = hue; ctx.lineWidth = 3; ctx.lineCap = 'round';
-  if (glyph === 'key' || glyph === 'keys') {
-    const one = (dx, col) => {
-      ctx.strokeStyle = col; ctx.fillStyle = col;
-      ctx.beginPath(); ctx.arc(dx - 10, -8, 8, 0, 7); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(dx - 4, -2); ctx.lineTo(dx + 14, 14); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(dx + 8, 8); ctx.lineTo(dx + 14, 4); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(dx + 13, 13); ctx.lineTo(dx + 19, 9); ctx.stroke();
-    };
-    if (glyph === 'keys') { one(-6, '#d9a441'); one(8, '#cfd6da'); } else one(0, hue);
-  } else if (glyph === 'candle' || glyph === 'flame') {
-    box(-7, -4, 14, 22, '#e8dcc0', 3);
-    if (glyph === 'flame') {
-      ctx.fillStyle = '#ffb84d';
-      ctx.beginPath(); ctx.ellipse(0, -13, 6, 10, 0, 0, 7); ctx.fill();
-      ctx.fillStyle = '#fff0c0';
-      ctx.beginPath(); ctx.ellipse(0, -9, 3, 5, 0, 0, 7); ctx.fill();
-    }
-  } else if (glyph === 'match') {
-    ctx.beginPath(); ctx.moveTo(-12, 14); ctx.lineTo(8, -8); ctx.stroke();
-    ctx.fillStyle = '#e05a4e'; ctx.beginPath(); ctx.arc(11, -11, 6, 0, 7); ctx.fill();
-  } else if (glyph === 'lens') {
-    ctx.beginPath(); ctx.arc(-4, -5, 13, 0, 7); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(6, 5); ctx.lineTo(16, 16); ctx.stroke();
-    ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.moveTo(-11, 2); ctx.lineTo(-1, -12); ctx.stroke();
-  } else if (glyph === 'page') {
-    box(-13, -17, 26, 34, hue, 2);
-    ctx.strokeStyle = 'rgba(90,70,40,0.7)'; ctx.lineWidth = 1.8;
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath(); ctx.moveTo(-8, -9 + i * 7); ctx.lineTo(8 - (i % 2) * 5, -9 + i * 7); ctx.stroke();
-    }
-  } else if (glyph === 'pot' || glyph === 'can') {
-    box(-13, -8, 26, 24, hue, 5);
-    box(-8, -15, 16, 8, '#8a6420', 3);
-    if (glyph === 'can') { ctx.beginPath(); ctx.moveTo(10, -10); ctx.lineTo(20, -18); ctx.stroke(); }
-  } else if (glyph === 'crank') {
-    ctx.beginPath(); ctx.moveTo(-16, 12); ctx.lineTo(-2, 12); ctx.lineTo(-2, -8); ctx.lineTo(12, -8); ctx.stroke();
-    ctx.beginPath(); ctx.arc(15, -8, 5, 0, 7); ctx.fill();
-    ctx.beginPath(); ctx.arc(-16, 12, 5, 0, 7); ctx.fill();
-  } else if (glyph === 'shard' || glyph === 'mirror') {
-    ctx.beginPath();
-    ctx.moveTo(0, -18); ctx.lineTo(14, 4); ctx.lineTo(4, 17); ctx.lineTo(-13, 8); ctx.lineTo(-9, -10);
-    ctx.closePath(); ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.moveTo(-6, 8); ctx.lineTo(6, -12); ctx.stroke();
-  } else if (glyph === 'cloth') {
-    box(-16, -12, 32, 24, hue, 4);
-    ctx.strokeStyle = 'rgba(140,110,70,0.7)'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(-16, -2); ctx.lineTo(16, -2); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(-16, 6); ctx.lineTo(16, 6); ctx.stroke();
-  } else if (glyph === 'prism') {
-    ctx.beginPath(); ctx.moveTo(0, -17); ctx.lineTo(16, 14); ctx.lineTo(-16, 14); ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(0, -17); ctx.lineTo(0, 14); ctx.stroke();
-  }
-  ctx.restore();
-}
-function drawInventory() {
-  const bar = ctx.createLinearGradient(0, 612, 0, H);
-  bar.addColorStop(0, '#241608'); bar.addColorStop(1, '#170d05');
-  box(0, 612, W, 108, bar, 0);
-  ctx.fillStyle = 'rgba(217,164,65,0.55)'; ctx.fillRect(0, 612, W, 1.5);
-  const shown = s.inventory.slice(0, 8);
-  for (let i = 0; i < 8; i++) {
-    const x = SLOT.x + i * (SLOT.w + SLOT.gap);
-    const id = shown[i];
-    box(x, SLOT.y, SLOT.w, SLOT.h, id ? 'rgba(255,225,170,0.10)' : 'rgba(255,225,170,0.04)', 10);
-    ctx.strokeStyle = id && id === selected ? '#ffb84d' : 'rgba(217,164,65,0.35)';
-    ctx.lineWidth = id && id === selected ? 3 : 1.5;
-    rr(x, SLOT.y, SLOT.w, SLOT.h, 10); ctx.stroke();
-    if (id) {
-      const item = itemById(id);
-      drawItemIcon(item.glyph, item.hue, x + SLOT.w / 2, SLOT.y + 30);
-      const name = item.name.length > 15 ? item.name.replace('Magnifying glass', 'Magnifier').replace('Polished mirror', 'Mirror') : item.name;
-      txt(name, x + SLOT.w / 2, SLOT.y + 64, 13.5, '#f3e5c8', 'center', '600');
-    }
-  }
-  // examine log: at most three short lines
-  log.forEach((line, i) => {
-    ctx.font = 'italic 600 16.5px Georgia, serif';
-    const shownLine = ctx.measureText(line).width > 452 ? `${line.slice(0, 54)}…` : line;
-    txt(shownLine, 796, 640 + i * 27, 16.5,
-      i === log.length - 1 ? '#ffe2ae' : 'rgba(243,229,200,0.55)', 'left', '600', 'italic');
-  });
-  if (hover && screen === 'play' && !overlay) {
-    txt(hover.label, 796, 640 + log.length * 27, 15, 'rgba(255,205,110,0.9)', 'left', '700');
-  }
-}
-
-// ---- lock overlays: one warm panel, big type, nothing else -------------------
-const panel = { x: 390, y: 150, w: 500, h: 400 };
-let overlayButtons = [];
-function drawPanel(title, sub) {
-  ctx.fillStyle = 'rgba(6,14,18,0.62)'; ctx.fillRect(0, 58, W, 554);
-  const g = ctx.createLinearGradient(panel.x, panel.y, panel.x, panel.y + panel.h);
-  g.addColorStop(0, '#3a2812'); g.addColorStop(1, '#241608');
-  box(panel.x, panel.y, panel.w, panel.h, g, 16);
-  ctx.strokeStyle = '#c9973f'; ctx.lineWidth = 2.5;
-  rr(panel.x, panel.y, panel.w, panel.h, 16); ctx.stroke();
-  txt(title, 640, panel.y + 48, 30, '#ffe2ae', 'center', '700');
-  if (sub) wrap(sub, 640, panel.y + 88, 430, 17, 'rgba(243,229,200,0.85)');
-  overlayButtons = [{ id: 'close', x: panel.x + panel.w - 52, y: panel.y + 14, w: 38, h: 38 }];
-  txt('✕', panel.x + panel.w - 33, panel.y + 34, 18, '#f3e5c8');
-}
-function button(id, x, y, w, h, label, fillStyle = 'rgba(217,164,65,0.18)', size = 20, colour = '#f3e5c8') {
-  box(x, y, w, h, fillStyle, 10);
-  ctx.strokeStyle = 'rgba(217,164,65,0.65)'; ctx.lineWidth = 1.8;
-  rr(x, y, w, h, 10); ctx.stroke();
-  txt(label, x + w / 2, y + h / 2 + 1, size, colour, 'center', '700');
-  overlayButtons.push({ id, x, y, w, h });
-}
-function drawOverlay() {
-  if (!overlay) return;
-  if (overlay === 'keypad') {
-    drawPanel('The brass keypad', 'Four numbers. The room has already told you.');
-    box(520, 252, 240, 56, '#10262e', 8);
-    txt(keypadEntry.padEnd(4, '·').split('').join('  '), 640, 281, 32, '#ffd98a', 'center', '700');
-    ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⏎'].forEach((k, i) => {
-      button(`key-${k}`, 528 + (i % 3) * 78, 326 + Math.floor(i / 3) * 56, 66, 46, k, undefined, 22);
-    });
-  } else if (overlay === 'book-order') {
-    drawPanel('Four bright spines', 'Pull them in the catalogue order. Warm to cool.');
-    txt(bookSeq.length ? bookSeq.join('  →  ') : '—', 640, 268, 22, '#ffd98a', 'center', '700');
-    [['RED', '#c03a36'], ['GOLD', '#d9a441'], ['TEAL', '#1f8a8a'], ['VIOLET', '#7a55a8']]
-      .forEach(([name, col], i) => {
-        button(`book-${name}`, 452 + i * 98, 308, 86, 168, '', col);
-        ctx.save();
-        ctx.translate(452 + i * 98 + 43, 392); ctx.rotate(-Math.PI / 2);
-        txt(name, 0, 0, 21, '#fff6dd', 'center', '700');
-        ctx.restore();
-      });
-    button('book-reset', 570, 496, 140, 40, 'Start over', undefined, 16);
-  } else if (overlay === 'dial-safe') {
-    drawPanel('The dial safe', 'The stopped minute, twice told: hour, then minute.');
-    [['HOUR', 0], ['MINUTE', 1]].forEach(([label, i]) => {
-      const x = 530 + i * 220;
-      txt(label, x, 272, 16, '#e8d9b8', 'center', '700');
-      button(`dial-${i}-up`, x - 34, 292, 68, 44, '▲');
-      box(x - 52, 346, 104, 72, '#10262e', 10);
-      txt(String(dial[i]), x, 383, 40, '#ffd98a', 'center', '700');
-      button(`dial-${i}-down`, x - 34, 428, 68, 44, '▼');
-    });
-    button('dial-open', 550, 490, 180, 46, 'Try the safe');
-  } else if (overlay === 'mirror-beam') {
-    drawPanel('Aim the lamplight', 'Tilt the polished mirror until the beam finds the brass eye.');
-    txt(`${beamAngle}°`, 640, 300, 54, '#ffd98a', 'center', '700');
-    [15, 30, 45, 60, 75].forEach((a, i) => {
-      button(`angle-${a}`, 452 + i * 80, 356, 68, 52, `${a}°`,
-        a === beamAngle ? 'rgba(255,184,77,0.4)' : undefined, 19);
-    });
-    button('beam-try', 545, 446, 190, 50, 'Let it shine');
-  } else if (overlay === 'weight-balance') {
-    drawPanel('Weigh what you owe', 'The ledger weighs 7. Put weights on the other pan.');
-    const total = weightsOn.reduce((n, w) => n + w, 0);
-    txt(`ledger 7   ·   pan ${total}`, 640, 282, 26, '#ffd98a', 'center', '700');
-    [1, 2, 4].forEach((w, i) => {
-      const on = weightsOn.includes(w);
-      button(`weight-${w}`, 482 + i * 112, 330, 96, 110, String(w),
-        on ? 'rgba(255,184,77,0.45)' : undefined, 40);
-      txt(on ? 'on the pan' : 'on the table', 482 + i * 112 + 48, 462, 14, 'rgba(243,229,200,0.8)');
-    });
-    button('balance-try', 545, 486, 190, 46, 'Let it settle');
-  } else if (overlay === 'choice') {
-    drawPanel('The great ledger', 'Dawn through the open door. Choose what leaves with you.');
-    button('choice-take', 438, 292, 404, 92, '', 'rgba(255,184,77,0.22)');
-    txt('Take the ledger into the dawn', 640, 326, 23, '#ffe2ae', 'center', '700');
-    txt('Every name in it, read aloud somewhere it matters.', 640, 356, 15.5, 'rgba(243,229,200,0.85)');
-    button('choice-leave', 438, 404, 404, 92, '', 'rgba(120,180,190,0.16)');
-    txt('Leave the archive its secret', 640, 438, 23, '#d7ecee', 'center', '700');
-    txt('Shelve it where the dust was undisturbed.', 640, 468, 15.5, 'rgba(243,229,200,0.85)');
-  }
-}
-
-// ---- title / pause / ending screens ------------------------------------------
-function drawTitle(t) {
-  s.room = 'reading';
-  drawScene(ctx, { ...s, inventory: ['lit-candle'] }, t, { lamp: 1, shot: true });
-  ctx.fillStyle = 'rgba(6,14,18,0.45)'; ctx.fillRect(0, 58, W, 554);
-  txt('THE LUMEN ARCHIVE', 640, 196, 62, '#ffe9bc', 'center', '700');
-  txt('a reading-room mystery', 640, 246, 26, '#ffd98a', 'center', '600', 'italic');
-  wrap('Locked in after closing, in a storm, with one lamp burning. '
-     + 'Five rooms, twenty-one puzzles, and a ledger that knows your name. '
-     + 'You have twenty minutes of light.',
-    640, 300, 620, 19, '#f3e5c8', 27);
-  overlayButtons = [];
-  button('begin', 540, 412, 200, 56, 'Begin', 'rgba(255,184,77,0.35)', 24);
-  let hasSave = false;
-  try { hasSave = !!localStorage.getItem('lumen-archive-save'); } catch { /* no save */ }
-  if (hasSave) button('continue', 540, 482, 200, 48, 'Continue', undefined, 19);
-  txt('Click to look · select an item, then where it belongs · H for a hint',
-    640, 566, 16, 'rgba(243,229,200,0.85)');
-}
-function drawEnding() {
-  ctx.fillStyle = 'rgba(6,14,18,0.66)'; ctx.fillRect(0, 58, W, 554);
-  const ending = s.ending === 'dawn-archivist'
-    ? { name: 'Ending I · The Dawn Archivist',
-        text: 'You carry the ledger out into the washed, early light. Every name in it '
-            + 'will be read aloud somewhere it matters. Behind you, the lamps go out '
-            + 'one by one, like a room finally allowed to sleep.' }
-    : { name: 'Ending II · The Kept Secret',
-        text: 'You close the ledger, shelve it where the dust was undisturbed, and walk '
-            + 'out empty-handed into the dawn. Some rooms keep their readers; this one '
-            + 'lets you go, and that is its own kind of trust.' };
-  txt(ending.name, 640, 210, 40, '#ffe9bc', 'center', '700');
-  wrap(ending.text, 640, 272, 680, 20, '#f3e5c8', 30);
-  txt(`Out with ${mmss(Math.max(0, s.secondsLeft))} of light to spare · `
-    + `the archive noticed you ${s.notices} time${s.notices === 1 ? '' : 's'}`,
-    640, 420, 18, '#ffd98a');
-  overlayButtons = [];
-  button('again', 545, 462, 190, 52, 'Read it again', 'rgba(255,184,77,0.3)', 19);
-}
-
-// ---- frame -------------------------------------------------------------------
-function draw(t) {
-  const flickering = performance.now() < flickerUntil;
-  const lamp = flickering ? 0.35 + 0.4 * Math.abs(Math.sin(t / 45)) : 0.96 + 0.04 * Math.sin(t / 700);
-  if (screen === 'title') { drawTitle(t); drawHud(t); drawInventory(); return; }
-  drawScene(ctx, s, t, {
-    lamp, hover: overlay ? null : hover, shot: !!shot,
-    keypadEntry, dialHour: shot === 'clock' ? 11 : dial[0],
-    dialMinute: shot === 'clock' ? 47 : dial[1],
-    weights: shot === 'ending' ? [1, 2, 4] : weightsOn,
-  });
-  // the stamp, when the archive has noticed you
-  if (s.notices > 0 && !overlay) {
-    ctx.save();
-    ctx.translate(1052, 128); ctx.rotate(-0.09);
-    ctx.strokeStyle = 'rgba(255,150,110,0.75)'; ctx.lineWidth = 2;
-    rr(-118, -20, 236, 40, 6); ctx.stroke();
-    txt(noticeStamp(s), 0, 1, 16.5, 'rgba(255,170,130,0.95)', 'center', '700', 'italic');
-    ctx.restore();
-  }
-  drawHud(t);
-  drawInventory();
-  if (overlay) drawOverlay();
-  if (screen === 'ending') drawEnding();
-  if (paused && screen === 'play') {
-    ctx.fillStyle = 'rgba(6,14,18,0.6)'; ctx.fillRect(0, 58, W, 554);
-    txt('Paused — the lamp waits with you.', 640, 320, 30, '#ffe9bc', 'center', '700');
-    txt('Press ❚❚ or Esc to go on reading.', 640, 362, 18, '#f3e5c8');
-  }
-  requestAnimationFrame(draw);
-}
-
-// ---- input -------------------------------------------------------------------
-function toGame(e) {
-  const r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
-}
-const inside = (p, b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
-
-function openLockFor(step) {
-  overlay = step.kind === 'choice' ? 'choice' : step.lock;
-  keypadEntry = ''; bookSeq = []; dial = [0, 0]; beamAngle = 30; weightsOn = [];
-  say(step.objective);
-}
-function hotspotClick(h) {
-  const step = currentStep(s);
-  sndClick();
-  if (step && step.room === s.room && step.target === h.target
-      && (step.kind === 'lock' || step.kind === 'choice')) {
-    if (step.kind === 'lock' && step.item && !s.inventory.includes(step.item)) {
-      say(`The stand is empty. It wants the ${itemById(step.item).name.toLowerCase()}.`);
-      return;
-    }
-    openLockFor(step);
-    return;
-  }
-  after(actOnTarget(s, h.target, selected));
-}
-function overlayClick(id) {
-  sndClick();
-  if (id === 'close') { overlay = null; return; }
-  if (id.startsWith('key-')) {
-    const k = id.slice(4);
-    if (k === 'C') keypadEntry = '';
-    else if (k === '⏎') { after(submitLock(s, 'keypad', keypadEntry)); keypadEntry = ''; }
-    else if (keypadEntry.length < 4) keypadEntry += k;
-  } else if (id.startsWith('book-')) {
-    if (id === 'book-reset') bookSeq = [];
-    else {
-      bookSeq.push(id.slice(5));
-      if (bookSeq.length === 4) { after(submitLock(s, 'book-order', [...bookSeq])); bookSeq = []; }
-    }
-  } else if (id.startsWith('dial-')) {
-    if (id === 'dial-open') after(submitLock(s, 'dial-safe', [...dial]));
-    else {
-      const [, i, dir] = id.split('-');
-      const max = i === '0' ? 12 : 59;
-      dial[Number(i)] = (dial[Number(i)] + (dir === 'up' ? 1 : max)) % (max + 1);
-    }
-  } else if (id.startsWith('angle-')) beamAngle = Number(id.slice(6));
-  else if (id === 'beam-try') after(submitLock(s, 'mirror-beam', beamAngle));
-  else if (id.startsWith('weight-')) {
-    const w = Number(id.slice(7));
-    weightsOn = weightsOn.includes(w) ? weightsOn.filter((x) => x !== w) : [...weightsOn, w];
-  } else if (id === 'balance-try') after(submitLock(s, 'weight-balance', [...weightsOn]));
-  else if (id === 'choice-take') after(chooseEnding(s, 'take'));
-  else if (id === 'choice-leave') after(chooseEnding(s, 'leave'));
-  else if (id === 'begin') {
-    s = newGame(); s.started = true; screen = 'play'; log = [];
-    say(roomById(s.room).intro); save();
-  } else if (id === 'continue') {
-    try {
-      const restored = restore(localStorage.getItem('lumen-archive-save') ?? '');
-      if (restored) { s = restored; s.started = true; screen = s.ending ? 'ending' : 'play'; }
-    } catch { /* start fresh below */ }
-    if (screen === 'title') { s = newGame(); s.started = true; screen = 'play'; }
-    say(roomById(s.room).intro);
-  } else if (id === 'again') {
-    s = newGame(); s.started = true; screen = 'play'; overlay = null; log = [];
-    say(roomById(s.room).intro); save();
-  }
-}
-canvas.addEventListener('pointermove', (e) => {
-  if (shot) return;
-  const p = toGame(e);
-  hover = screen === 'play' && !overlay
-    ? (HOTSPOTS[s.room] ?? []).find((h) => inside(p, h)) ?? null : null;
-  canvas.style.cursor = hover || overlayButtons.some((b) => inside(p, b)) ? 'pointer' : 'default';
-});
-canvas.addEventListener('pointerdown', (e) => {
-  if (shot) return;
-  const p = toGame(e);
-  if (screen === 'play' && p.y < 58) {
-    const b = hudButtons.find((btn) => inside(p, btn));
-    if (!b) return;
-    sndClick();
-    if (b.id === 'hint') { const h = nextHint(s); say(`Hint ${h.tier}/3 — ${h.text}`); }
-    if (b.id === 'pause') paused = !paused;
-    if (b.id === 'sound') soundOn = !soundOn;
-    return;
-  }
-  if (paused) { paused = false; return; }
-  if (screen !== 'play' || overlay) {
-    const b = [...overlayButtons].reverse().find((btn) => inside(p, btn));
-    if (b) overlayClick(b.id);
-    return;
-  }
-  // inventory: select, deselect, or combine two items
-  if (p.y >= 612) {
-    const i = Math.floor((p.x - SLOT.x) / (SLOT.w + SLOT.gap));
-    const id = s.inventory.slice(0, 8)[i];
-    if (!id || p.x > SLOT.x + i * (SLOT.w + SLOT.gap) + SLOT.w) return;
-    sndClick();
-    if (!selected) { selected = id; say(`${itemById(id).name} — now where it belongs, or another item.`); }
-    else if (selected === id) selected = null;
-    else { const r = combine(s, selected, id); if (r.ok) selected = null; after(r); }
-    return;
-  }
-  const h = (HOTSPOTS[s.room] ?? []).find((spot) => inside(p, spot));
-  if (h) hotspotClick(h);
-});
-window.addEventListener('keydown', (e) => {
-  if (shot) return;
-  if (overlay === 'keypad' && /^[0-9]$/.test(e.key) && keypadEntry.length < 4) {
-    keypadEntry += e.key; sndClick(); return;
-  }
-  if (overlay === 'keypad' && e.key === 'Enter') {
-    after(submitLock(s, 'keypad', keypadEntry)); keypadEntry = ''; return;
-  }
-  if (e.key === 'Escape') { if (overlay) overlay = null; else paused = !paused; return; }
-  if (screen !== 'play' || overlay) return;
-  if (e.key === 'h' || e.key === 'H') { const h = nextHint(s); say(`Hint ${h.tier}/3 — ${h.text}`); }
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const spots = HOTSPOTS[s.room] ?? [];
-    tabIndex = (tabIndex + 1) % spots.length;
-    hover = spots[tabIndex];
-    say(hover.label);
-  }
-  if (e.key === 'Enter' && hover) hotspotClick(hover);
-});
-
-// the storm clock: twenty minutes of light
-setInterval(() => {
-  if (shot || screen !== 'play' || paused || !s.started) return;
-  const r = tick(s);
-  if (r.expired) { flickerUntil = performance.now() + 1400; say(r.line); sndWrong(); save(); }
-}, 1000);
-
-if (!shot) say('Rain on the glass. One lamp still burning.');
-requestAnimationFrame(draw);
+function clockFace(x,y,r,h,m){circ("#fff7e0",x,y,r);ctx.strokeStyle="#8a5a24";ctx.lineWidth=7;ctx.stroke();
+ for(let i=0;i<12;i++){const a=i/12*Math.PI*2;circ("#7c4a21",x+Math.sin(a)*(r-12),y-Math.cos(a)*(r-12),3);}
+ ctx.strokeStyle="#263238";ctx.lineCap="round";ctx.lineWidth=6;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.sin(h/12*Math.PI*2)*r*.5,y-Math.cos(h/12*Math.PI*2)*r*.5);ctx.stroke();
+ ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.sin(m/60*Math.PI*2)*r*.75,y-Math.cos(m/60*Math.PI*2)*r*.75);ctx.stroke();circ("#d64545",x,y,6);}
+function room2(){const g=ctx.createLinearGradient(0,64,0,620);g.addColorStop(0,"#4a2c50");g.addColorStop(1,"#241426");ctx.fillStyle=g;ctx.fillRect(0,64,W,556);
+ fill("#2e1a0c",0,520,W,100);glow(640,280,420,"rgba(255,190,110,.25)");
+ [[190,250,105,12,0],[430,215,82,6,30],[640,260,125,12,0],[860,215,82,9,45],[1085,250,105,3,15]].forEach(c=>clockFace(...c));
+ // pendulum + gears
+ ctx.strokeStyle="#c98a3d";ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(640,385);ctx.lineTo(700,505);ctx.stroke();circ("#f5c542",706,518,30);
+ for(const[x,y,r]of[[300,470,52],[980,470,52],[640,470,40]]){ctx.fillStyle="#b7792e";for(let i=0;i<8;i++){ctx.save();ctx.translate(x,y);ctx.rotate(i*Math.PI/4);ctx.fillRect(-9,-r-12,18,24);ctx.restore();}circ("#8a5a24",x,y,r);circ("#2e1a0c",x,y,r*.38);}
+ keeper(120,515,.9);txt("12:00",640,120,34,"#ffe9c4");
+ PUZZLES.filter(p=>p.room===2).forEach((p,i)=>badge(HOT[2][i][0],HOT[2][i][1],p,i===1));}
+function room3(){const g=ctx.createLinearGradient(0,64,0,620);g.addColorStop(0,"#173f3a");g.addColorStop(1,"#0c2422");ctx.fillStyle=g;ctx.fillRect(0,64,W,556);
+ fill("#12302c",0,520,W,100);
+ // pipes
+ ctx.strokeStyle="#c2703d";ctx.lineWidth=34;ctx.lineCap="round";ctx.beginPath();ctx.moveTo(80,180);ctx.lineTo(1200,180);ctx.stroke();
+ ctx.strokeStyle="#8a4a24";ctx.lineWidth=22;ctx.beginPath();ctx.moveTo(300,180);ctx.lineTo(300,470);ctx.moveTo(980,180);ctx.lineTo(980,470);ctx.stroke();
+ for(const x of[300,560,800,1040]){ctx.strokeStyle="#e11d48";ctx.lineWidth=8;ctx.beginPath();ctx.arc(x,180,26,0,7);ctx.stroke();ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(x-26,180);ctx.lineTo(x+26,180);ctx.moveTo(x,154);ctx.lineTo(x,206);ctx.stroke();circ("#f5c542",x,180,7);}
+ // tank + water
+ fill("rgba(170,225,255,.28)",760,300,300,220,18);fill("#1d7fb8",770,400,280,110,12);txt("5 kg",910,455,30,"#e0f2fe");
+ // mirrors + beam
+ const beam=[[180,500],[430,300],[700,430],[910,330]];ctx.strokeStyle="#ffe45e";ctx.lineWidth=9;ctx.shadowColor="#ffe45e";ctx.shadowBlur=22;
+ ctx.beginPath();beam.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();ctx.shadowBlur=0;
+ for(const[x,y]of beam.slice(1,3)){ctx.save();ctx.translate(x,y);ctx.rotate(-.6);fill("#dbeafe",-10,-62,20,124,8);ctx.strokeStyle="#f5c542";ctx.lineWidth=5;rr(-10,-62,20,124,8);ctx.stroke();ctx.restore();}
+ circ("#fff7ae",180,500,26);glow(180,500,110,"rgba(255,230,120,.6)");
+ // pump
+ fill("#374151",470,430,220,110,16);circ("#f59e0b",580,430,48);txt("⚙️",580,430,44);
+ keeper(1130,515,.9);txt("60°",430,215,32,"#fef08a");
+ PUZZLES.filter(p=>p.room===3).forEach((p,i)=>badge(HOT[3][i][0],HOT[3][i][1],p,i===0));}
+function room4(){const g=ctx.createLinearGradient(0,64,0,620);g.addColorStop(0,"#26355e");g.addColorStop(1,"#141d33");ctx.fillStyle=g;ctx.fillRect(0,64,W,556);
+ fill("#1b2745",0,520,W,100);
+ fill("#0b1e3a",70,100,360,300,12);for(let i=0;i<60;i++)circ("#fff",90+(i*53)%320,120+(i*37)%260,2+(i%3));circ("#e8f2ff",350,160,30);
+ // chart table
+ fill("#e8d5a8",500,150,430,300,8);ctx.strokeStyle="#b0894a";ctx.lineWidth=3;
+ for(let i=0;i<6;i++){ctx.beginPath();ctx.moveTo(520,190+i*42);ctx.bezierCurveTo(640,160+i*42,760,220+i*42,910,185+i*42);ctx.stroke();}
+ ctx.strokeStyle="#d64545";ctx.lineWidth=5;ctx.setLineDash([12,9]);ctx.beginPath();ctx.moveTo(545,405);ctx.lineTo(680,300);ctx.lineTo(800,330);ctx.lineTo(885,205);ctx.stroke();ctx.setLineDash([]);
+ txt("✕",890,200,40,"#d64545");txt("270°",640,120,32,"#ffe9c4");
+ // vault door right
+ circ("#5b6472",1085,330,150);circ("#39424f",1085,330,118);circ("#f5c542",1085,330,44);
+ for(let i=0;i<6;i++){const a=i*Math.PI/3;circ("#cbd5e1",1085+Math.cos(a)*92,330+Math.sin(a)*92,13);}
+ keeper(180,515,.9);
+ PUZZLES.filter(p=>p.room===4).forEach((p,i)=>badge(HOT[4][i][0],HOT[4][i][1],p,i===3));}
+function room5(){const g=ctx.createLinearGradient(0,64,0,620);g.addColorStop(0,"#f2a65a");g.addColorStop(.6,"#7a4a6b");g.addColorStop(1,"#1d3a5f");ctx.fillStyle=g;ctx.fillRect(0,64,W,556);
+ circ("#ffe9a8",640,300,86);glow(640,300,330,"rgba(255,220,140,.65)");
+ ctx.fillStyle="rgba(255,240,170,.75)";ctx.beginPath();ctx.moveTo(640,300);ctx.lineTo(90,190);ctx.lineTo(90,400);ctx.fill();
+ ctx.beginPath();ctx.moveTo(640,300);ctx.lineTo(1190,190);ctx.lineTo(1190,400);ctx.fill();
+ // lamp lens
+ fill("#263238",520,180,240,240,18);for(let i=0;i<5;i++){ctx.strokeStyle="#ffe9a8";ctx.lineWidth=7;ctx.beginPath();ctx.ellipse(640,300,34+i*20,96,0,0,7);ctx.stroke();}
+ fill("#1d3a5f",0,500,W,120);ctx.strokeStyle="#7dd3fc";ctx.lineWidth=4;
+ for(let r=0;r<3;r++){ctx.beginPath();for(let x=0;x<=W;x+=24)ctx.lineTo(x,530+r*30+Math.sin(x/36+r)*7);ctx.stroke();}
+ txt("⛵",1080,500,64);keeper(300,500,1);
+ PUZZLES.filter(p=>p.room===5).forEach((p,i)=>badge(HOT[5][i][0],HOT[5][i][1],p,i===3));}
+function hud(){fill("#1c1108",0,0,W,64);txt("🗼 LUMEN KEEPER",24,32,24,"#ffd97a","left");
+ const mm=String(Math.floor(S.secondsLeft/60)).padStart(2,"0"),ss=String(S.secondsLeft%60).padStart(2,"0");
+ txt(`⏱ ${mm}:${ss}`,400,32,28,S.secondsLeft<300?"#f87171":"#fff");
+ txt(`${S.room}/5`,520,32,24,"#ffe9c4");txt(`🧩 ${S.solved.length}/24`,640,32,24,"#a7f3d0");
+ for(let i=0;i<24;i++)circ(i<S.solved.length?"#22c55e":"#574433",720+i*9,32,3.5);
+ ROOMS.forEach((r,i)=>{const x=955+i*50,un=roomUnlocked(S,r.id);
+  fill(S.room===r.id?"#f59e0b":"#3a2817",x,12,42,40,10);txt(un?r.icon:"🔒",x+21,33,20);
+  if(un)buttons.push({x,y:12,w:42,h:40,fn:()=>{S.room=r.id;modal=null;}});});
+ // hint + reset
+ btn(1218,12,50,40,"💡",()=>{const n=nextPuzzle(S);if(n){const h=useHint(S,n.id);say(`💡 ${h.tier}/3 · ${h.text} (−1:00)`);save();}},"#3a2817","#fff",20);}
+function inventory(){fill("#160d06",0,620,W,100);txt("🎒",40,670,34);
+ const tied=shot==="cover"||(nextPuzzle(S)?.needs==="lit-torch"&&!S.inventory.includes("lit-torch"));
+ S.inventory.slice(-10).forEach((id,i)=>{const x=86+i*104,it=item(id);
+  const hot=tied&&(id==="torch"||id==="battery");
+  fill(selected===id?"#f59e0b":hot?"#7c4a03":"#2e1f12",x,632,92,76,14);
+  if(hot){ctx.strokeStyle="#ffd34d";ctx.lineWidth=4;rr(x,632,92,76,14);ctx.stroke();}
+  txt(it.icon,x+46,664,36);txt(it.name.split(" ")[0],x+46,696,13,"#ffe9c4");
+  buttons.push({x,y:632,w:92,h:76,fn:()=>clickItem(id)});});
+ if(tied&&S.inventory.includes("torch")&&S.inventory.includes("battery")){
+  const i1=S.inventory.indexOf("torch"),i2=S.inventory.indexOf("battery");
+  txt("+",86+Math.max(i1,i2)*104-6,664,30,"#ffd34d");txt("→ 💡 beam",86+Math.max(i1,i2)*104+120,650,19,"#ffd34d","left");}
+ if(toast&&Date.now()<toastT){fill("rgba(20,12,6,.92)",340,566,600,44,22);txt(toast,640,589,20,"#ffe9c4");}}
+function say(t){toast=t;toastT=Date.now()+4200;}
+function clickItem(id){if(!selected){selected=id;say(`${item(id).icon} ${item(id).name} — tap a second item to combine`);return;}
+ if(selected===id){selected=null;return;}
+ const r=combine(S,selected,id);selected=null;
+ say(r.ok?`✨ ${item(r.result).icon} ${item(r.result).name}!`:"✖ No fit");save();}
+function openPuzzle(p){if(S.solved.includes(p.id)){say(`✓ ${p.title}`);return;}
+ const nxt=nextPuzzle(S);if(!nxt||p.id!==nxt.id){say("🔒 Solve the glowing lock first");return;}
+ if(p.needs&&!S.inventory.includes(p.needs)){say(`Needs ${item(p.needs).icon} ${item(p.needs).name} — combine in 🎒`);return;}
+ modal=p;input=p.type==="keypad"?"":p.type==="symbol"?["★","★","★","★"]:p.type==="lever"?[]:0;}
+function modalDraw(){if(!modal)return;const p=modal;fill("rgba(8,5,3,.72)",0,64,W,556);
+ fill("#2b1c10",340,110,600,470,24);ctx.strokeStyle="#f5c542";ctx.lineWidth=4;rr(340,110,600,470,24);ctx.stroke();
+ txt(`${{keypad:"🔢",dial:"🎛️",symbol:"✦",lever:"🕹️", "mirror-beam":"🪞",weight:"⚖️"}[p.type]} ${p.title}`,640,152,32,"#ffd97a");
+ txt(p.clue,640,196,22,"#ffe9c4");btn(880,126,44,44,"✕",()=>modal=null);
+ const submit=()=>{const r=attempt(S,p.id,input);
+   if(r.ok){say(r.gives?`✓ +${item(r.gives).icon} ${item(r.gives).name}`:"✓ Unlocked!");modal=null;}
+   else say(r.escalation||"✖ Wrong");save();};
+ if(p.type==="keypad"){txt(input.padEnd(4,"•"),640,258,54,"#a7f3d0");
+  "123456789⌫0✓".split("").forEach((k,i)=>{const x=520+(i%3)*88,y=310+Math.floor(i/3)*64;
+   btn(x,y,76,54,k,()=>{if(k==="⌫")input=input.slice(0,-1);else if(k==="✓")submit();else if(input.length<4)input+=k;},"#3a2817","#fff",26);});}
+ else if(p.type==="symbol"){const syms=["★","☾","⚓","●","☀"];
+  input.forEach((s,i)=>btn(440+i*104,280,92,92,s,()=>{input[i]=syms[(syms.indexOf(s)+1)%syms.length];},"#3a2817","#ffd97a",44));
+  btn(540,420,200,62,"✓ OPEN",submit,"#16a34a","#052e16",26);}
+ else if(p.type==="lever"){txt(input.join(" ")||"— — —",640,268,44,"#a7f3d0");
+  ["L","C","R"].forEach((k,i)=>btn(440+i*140,320,120,80,k,()=>{if(input.length<3)input.push(k);},"#3a2817","#ffd97a",36));
+  btn(440,440,170,58,"⌫",()=>input.pop());btn(670,440,170,58,"✓ PULL",submit,"#16a34a","#052e16",24);}
+ else{const step=p.type==="mirror-beam"?15:1,max=p.type==="dial"?999:p.type==="mirror-beam"?165:30;
+  txt(p.type==="weight"?`${input} kg`:p.type==="mirror-beam"?`${input}°`:`${input}`,640,300,64,"#a7f3d0");
+  if(p.type==="mirror-beam"){ctx.strokeStyle="#ffe45e";ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(470,410);
+   const a=input*Math.PI/180;ctx.lineTo(470+Math.cos(-a)*300,410+Math.sin(-a)*180);ctx.stroke();txt("🪞",470,410,44);}
+  btn(430,450,110,62,"−",()=>input=Math.max(0,input-step),"#3a2817","#fff",34);
+  btn(560,450,110,62,"+",()=>input=Math.min(max,input+step),"#3a2817","#fff",34);
+  btn(700,450,150,62,"✓ OPEN",submit,"#16a34a","#052e16",24);}}
+function endingDraw(){if(S.solved.length<24)return;fill("rgba(8,5,3,.55)",0,64,W,556);
+ txt("🌅 DAWN — CHOOSE",640,150,42,"#ffd97a");
+ if(S.ending){const e=ENDINGS.find(e=>e.id===S.ending);txt(e.icon,640,300,110);txt(e.title,640,410,40,"#fff");txt(e.text,640,462,24,"#ffe9c4");
+  btn(520,510,240,60,"↻ Play again",()=>{S=createState();save();},"#f59e0b","#2b1c10",24);return;}
+ ENDINGS.forEach((e,i)=>{const x=190+i*320;fill("#2b1c10",x,240,280,260,22);ctx.strokeStyle="#f5c542";ctx.lineWidth=3;rr(x,240,280,260,22);ctx.stroke();
+  txt(e.icon,x+140,330,84);txt(e.title,x+140,435,27,"#ffe9c4");
+  buttons.push({x,y:240,w:280,h:260,fn:()=>{chooseEnding(S,e.id);save();}});});}
+function draw(){buttons=[];ctx.clearRect(0,0,W,H);
+ [room1,room2,room3,room4,room5][S.room-1]();hud();inventory();modalDraw();endingDraw();
+ requestAnimationFrame(draw);}
+cv.addEventListener("pointerdown",e=>{const r=cv.getBoundingClientRect();
+ const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;
+ for(let i=buttons.length-1;i>=0;i--){const b=buttons[i];
+  if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h){b.fn();return;}}});
+addEventListener("keydown",e=>{if(e.key>="1"&&e.key<="5"&&roomUnlocked(S,+e.key))S.room=+e.key;
+ if(e.key==="Escape")modal=null;});
+setInterval(()=>{if(!shot&&!S.ending&&S.secondsLeft>0){S.secondsLeft--;if(S.secondsLeft%10===0)save();}},1000);
+draw();

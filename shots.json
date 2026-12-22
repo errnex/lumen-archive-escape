@@ -1,1 +1,6 @@
-[{"name":"1-cover.jpg","query":"?shot=cover"},{"name":"2-clock-gallery.jpg","query":"?shot=clock"},{"name":"3-mirror-beam.jpg","query":"?shot=beam"},{"name":"4-ending-choice.jpg","query":"?shot=ending"}]
+[
+ {"name":"1-cover.jpg","query":"?shot=cover"},
+ {"name":"2-clock-gallery.jpg","query":"?shot=clock"},
+ {"name":"3-mirror-beam.jpg","query":"?shot=mirror"},
+ {"name":"4-ending-choice.jpg","query":"?shot=ending"}
+]
