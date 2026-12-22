@@ -1,117 +1,135 @@
-// Logic tests for The Lumen Archive II: every counted claim, a full simulated
-// solution path, wrong-code ledger + alarm thresholds, deterministic hand-in.
-// Run: node test-logic.mjs   (exit 1 on any failure)
-import { readFileSync, mkdtempSync, readdirSync, statSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
+// The Lumen Archive — logic test (node, standard library only).
+// Asserts the counted content the title promises (5 rooms, 21 linked puzzles,
+// 5 lock types, 18 items, 6 combines, 3 hints each, 2 endings), plays the full
+// solution through the real engine twice (once per ending), and checks the
+// wrong-code consequence escalates. Run: node test-logic.mjs
 
-const here = dirname(fileURLToPath(import.meta.url));
-const sandbox = { window: {}, console };
-vm.createContext(sandbox);
-for (const f of ['game/src/data.js', 'game/src/engine.js']) {
-  vm.runInContext(readFileSync(join(here, f), 'utf8'), sandbox, { filename: f });
+import assert from 'node:assert/strict';
+import { ROOMS, STEPS, ITEMS, COMBINES, LOCK_TYPES, ENDINGS, TIME_LIMIT_SECONDS } from './game/src/data.js';
+import {
+  newGame, currentStep, progress, noticeStamp, actOnTarget, combine,
+  submitLock, chooseEnding, nextHint, tick, serialize, restore,
+} from './game/src/engine.js';
+
+let checks = 0;
+const ok = (cond, msg) => { assert.ok(cond, msg); checks++; };
+
+// ---- the counts in the title are true in the data ---------------------------
+ok(ROOMS.length === 5, '5 rooms');
+ok(STEPS.length === 21, '21 linked puzzle steps');
+ok(LOCK_TYPES.length === 5, '5 lock types');
+ok(ITEMS.length === 18, '18 items');
+ok(COMBINES.length === 6, '6 inventory combines');
+ok(ENDINGS.length === 2, '2 endings');
+ok(TIME_LIMIT_SECONDS === 20 * 60, 'timer is 20:00');
+ok(STEPS.every((st) => st.hints.length === 3), '3 tiered hints per puzzle');
+ok(new Set(STEPS.map((st) => st.id)).size === 21, 'step ids unique');
+ok(new Set(ITEMS.map((i) => i.id)).size === 18, 'item ids unique');
+ok(LOCK_TYPES.map((l) => l.id).join() === 'keypad,book-order,dial-safe,mirror-beam,weight-balance',
+  'the five locks: keypad, book order, dial safe, mirror beam, weight balance');
+for (const room of ROOMS) {
+  ok(STEPS.some((st) => st.room === room.id), `room ${room.id} has puzzles`);
 }
-const D = sandbox.window.Lumen.DATA, E = sandbox.window.Lumen.ENGINE;
-
-let pass = 0, fail = 0;
-const check = (name, cond, extra = '') => {
-  if (cond) { pass++; console.log('PASS ' + name + (extra ? ' = ' + extra : '')); }
-  else { fail++; console.log('FAIL ' + name + (extra ? ' = ' + extra : '')); }
-};
-
-check('rooms', D.ROOMS.length === 6, D.ROOMS.length);
-check('puzzle steps', D.STEPS.length === 36, D.STEPS.length);
-check('steps per room 6x6', D.ROOMS.every((r) => D.STEPS.filter((s) => s.room === r.id).length === 6));
-check('locks', D.LOCKS.length === 24, D.LOCKS.length);
-check('lock types', new Set(D.LOCKS.map((l) => l.type)).size === 8, [...new Set(D.LOCKS.map((l) => l.type))].join(','));
-check('items', D.ITEMS.length === 28, D.ITEMS.length);
-check('combines', D.COMBINES.length === 10, D.COMBINES.length);
-check('hotspots', D.HOTSPOTS.length === 48, D.HOTSPOTS.length);
-check('hotspots have descriptions', D.HOTSPOTS.every((h) => h.desc.length > 8));
-check('modes', D.MODES.length === 4, D.MODES.map((m) => m.id).join(','));
-check('endings', D.ENDINGS.length === 4, D.ENDINGS.map((e) => e.id).join(','));
-check('feats', D.FEATS.length === 32, D.FEATS.length);
-check('hint tiers 3 per step', D.STEPS.every((s) => s.hints.length === 3), '36x3=108');
-check('dependency chain linked', D.STEPS.every((s, i) => i === 0 ? s.after === null : s.after === 'step' + (i - 1)));
-check('every lock used by a step', D.LOCKS.every((l) => D.STEPS.some((s) => s.lockId === l.id)));
-
-// Full solution path simulation
-const st = E.createState('story');
-let guard = 0;
-while (!st.finished && guard++ < 200) {
-  E.tryAllCombines(st);
-  const step = E.currentStep(st);
-  if (!step) break;
-  const lock = step.lockId ? D.LOCKS.find((l) => l.id === step.lockId) : null;
-  const r = E.attemptStep(st, lock ? lock.code : '');
-  if (!r.ok) { check('solution step ' + step.id, false, JSON.stringify(r)); break; }
+for (const c of COMBINES) {
+  ok(ITEMS.some((i) => i.id === c.makes), `combine ${c.id} makes a real item`);
 }
-check('full solution path finishes', st.finished === true, 'guard=' + guard);
-check('all 36 solved', Object.keys(st.solved).length === 36, Object.keys(st.solved).length);
-check('all 24 locks open', Object.keys(st.openLocks).length === 24, Object.keys(st.openLocks).length);
-check('all 10 combines done', Object.keys(st.combinesDone).length === 10, Object.keys(st.combinesDone).length);
-check('inventory >= 24 items at end', st.inventory.length >= 24, st.inventory.length);
-check('ending assigned', ['dawn', 'keeper', 'dim', 'bargain'].includes(st.ending), st.ending);
-check('feats earned >= 25', Object.keys(st.feats).length >= 25, Object.keys(st.feats).length);
 
-// Wrong-code ledger + alarm thresholds (3 dim, 6 timer, 9 patrol re-lock)
-const w = E.createState('timed');
-E.attemptStep(w, ''); // step0 inspect
-for (let i = 0; i < 3; i++) E.attemptStep(w, '9999');
-check('ledger logs wrong codes', w.ledger.length === 3 && /code 9999 rejected.*attempt 3/.test(w.ledger[2]), w.ledger[2]);
-check('alarm 3 dims lights', w.alarm === 3 && w.dimmed === true, 'alarm=' + w.alarm);
-for (let i = 0; i < 3; i++) E.attemptStep(w, '8888');
-check('alarm 6 timer penalty -120s', w.alarm === 6 && w.timerPenalised && w.timeLeft === 1080, 'timeLeft=' + w.timeLeft);
-E.attemptStep(w, '1847'); // open gate correctly
-for (let i = 0; i < 3; i++) { // next lock is step3; walk there first
-  const s = E.currentStep(w);
-  if (s && !s.lockId) E.attemptStep(w, '');
+// ---- play the whole game, exactly as a player would -------------------------
+function playThrough(choice) {
+  const s = newGame();
+  s.started = true;
+  const must = (r, what) => { ok(r.ok, `${what}: ${r.line}`); return r; };
+
+  // Room I · The Reading Room
+  must(actOnTarget(s, 'plaque'), 'read plaque');
+  must(actOnTarget(s, 'desk'), 'search desk');
+  ok(s.inventory.includes('brass-key') && s.inventory.includes('matches'), 'desk grants key+matches');
+  must(actOnTarget(s, 'cabinet', 'brass-key'), 'unlock cabinet');
+  must(combine(s, 'candle', 'matches'), 'light candle');
+  ok(s.inventory.includes('lit-candle'), 'lit candle carried');
+  must(submitLock(s, 'keypad', '1847'), 'keypad 1847');
+  ok(s.room === 'stacks', 'keypad opens the stacks');
+
+  // Room II · The Catalogue Stacks
+  must(submitLock(s, 'book-order', ['RED', 'GOLD', 'TEAL', 'VIOLET']), 'book order');
+  must(combine(s, 'torn-page', 'glue-pot'), 'mend page');
+  must(actOnTarget(s, 'catalogue', 'magnifier'), 'read mended page');
+  must(actOnTarget(s, 'gate', 'silver-key'), 'silver gate');
+  ok(s.room === 'clock', 'gate opens the clock gallery');
+
+  // Room III · The Clock Gallery
+  must(actOnTarget(s, 'clock-case'), 'search clock case');
+  must(combine(s, 'oil-can', 'crank'), 'oil crank');
+  must(actOnTarget(s, 'great-clock', 'oiled-crank'), 'wind clock');
+  must(submitLock(s, 'dial-safe', [11, 47]), 'dial safe 11/47');
+  ok(s.room === 'mirror', 'safe opens the mirror room');
+
+  // Room IV · The Mirror Room
+  must(actOnTarget(s, 'writing-slope'), 'search writing slope');
+  must(combine(s, 'mirror-shard', 'cloth'), 'polish mirror');
+  must(submitLock(s, 'mirror-beam', 45), 'beam at 45 degrees');
+  must(combine(s, 'magnifier', 'prism'), 'make star lens');
+  ok(s.room === 'vault', 'star lens opens the vault');
+
+  // Room V · The Vault of Ledgers
+  must(submitLock(s, 'weight-balance', [1, 2, 4]), 'balance 1+2+4=7');
+  must(combine(s, 'brass-key', 'silver-key'), 'bind twin keys');
+  must(actOnTarget(s, 'twin-door', 'twin-keys'), 'twin door');
+  const end = must(chooseEnding(s, choice), `ending: ${choice}`);
+  ok(progress(s) === 21, 'all 21 puzzles solved');
+  ok(currentStep(s) === null, 'no step remains');
+  return { s, end };
 }
-for (let i = 0; i < 3; i++) E.attemptStep(w, '42');
-check('alarm 9 patrol re-locks', w.alarm >= 9 && w.patrolLock !== null, 'alarm=' + w.alarm + ' patrol=' + w.patrolLock);
-const patrol = D.LOCKS.find((l) => l.id === w.patrolLock);
-const cleared = E.attemptStep(w, patrol.code);
-check('patrol lock re-enterable', cleared.ok === true && w.patrolLock === null);
 
-// Modes: hardcore no hints + alarm x2; pass-and-play alternates; timed clock
-const h = E.createState('hardcore');
-check('hardcore hints blocked', E.useHint(h) === null);
-E.attemptStep(h, ''); E.attemptStep(h, '0000');
-check('hardcore alarm x2', h.alarm === 2, h.alarm);
-const p = E.createState('passplay');
-E.attemptStep(p, '');
-check('passplay turn alternates + per-player score', p.turn === 1 && p.playerScores[0] === 100, JSON.stringify(p.playerScores));
-const t = E.createState('timed'); E.tick(t, 60);
-check('timed countdown', t.timeLeft === 1140, t.timeLeft);
-const hintState = E.createState('story');
-const h1 = E.useHint(hintState), h2 = E.useHint(hintState), h3 = E.useHint(hintState);
-check('hint tiers escalate with cost', h1.tier === 1 && h2.tier === 2 && h3.tier === 3 && hintState.score === -85, 'score=' + hintState.score);
+const a = playThrough('take');
+ok(a.s.ending === 'dawn-archivist', 'ending I reachable (take the ledger)');
+const b = playThrough('leave');
+ok(b.s.ending === 'kept-secret', 'ending II reachable (leave the secret)');
 
-// Deterministic hand-in: run main.ts twice, byte-identical dossier
-function hashTree(dir) {
-  const parts = [];
-  const walk = (d, rel) => {
-    for (const name of readdirSync(d).sort()) {
-      const full = join(d, name), r = rel ? rel + '/' + name : name;
-      if (statSync(full).isDirectory()) walk(full, r);
-      else parts.push(r + ':' + createHash('sha256').update(readFileSync(full)).digest('hex'));
-    }
-  };
-  walk(dir, '');
-  return createHash('sha256').update(parts.join('\n')).digest('hex');
+// ---- wrong codes: the archive notices, harder each time ---------------------
+{
+  const s = newGame(); s.started = true;
+  actOnTarget(s, 'plaque'); actOnTarget(s, 'desk');
+  actOnTarget(s, 'cabinet', 'brass-key'); combine(s, 'matches', 'candle');
+  const before = s.secondsLeft;
+  const w1 = submitLock(s, 'keypad', '0000');
+  ok(!w1.ok && w1.wrong && s.notices === 1, 'first wrong code noticed');
+  ok(noticeStamp(s) === 'the archive notices', 'first stamp');
+  ok(s.secondsLeft === before - 30, 'wrong code costs 30 seconds');
+  submitLock(s, 'keypad', '1234');
+  ok(noticeStamp(s) === 'the archive notices again', 'second stamp escalates');
+  submitLock(s, 'keypad', '9999');
+  ok(noticeStamp(s) === 'the lamps lean toward you', 'third stamp escalates further');
+  ok(progress(s) === 4, 'wrong codes never advance the puzzle');
+  ok(submitLock(s, 'keypad', '1847').ok, 'right code still works after wrong ones');
 }
-const tmpBase = process.env.TMPDIR || join(here, '.tmp-test');
-const out1 = mkdtempSync(join(tmpBase, 'lumen-out1-'));
-const out2 = mkdtempSync(join(tmpBase, 'lumen-out2-'));
-for (const out of [out1, out2]) {
-  execFileSync(process.execPath, [join(here, 'main.ts')], { env: { ...process.env, MAKEFUN_OUTPUT_DIR: out }, stdio: 'pipe' });
-}
-check('deterministic output (2 runs byte-identical)', hashTree(out1) === hashTree(out2), hashTree(out1).slice(0, 16));
-const dossier = JSON.parse(readFileSync(join(out1, 'dossier.json'), 'utf8'));
-check('dossier written', !!dossier, Object.keys(dossier).join(',').slice(0, 80));
 
-console.log('\n' + pass + ' passed, ' + fail + ' failed');
-process.exit(fail ? 1 : 0);
+// ---- hints, timer, save ------------------------------------------------------
+{
+  const s = newGame(); s.started = true;
+  ok(nextHint(s).tier === 1 && nextHint(s).tier === 2 && nextHint(s).tier === 3, 'hints tier 1-2-3');
+  ok(nextHint(s).tier === 3, 'hints stop at tier 3');
+  actOnTarget(s, 'plaque');
+  ok(s.hintTier === 0, 'hint tier resets on the next puzzle');
+
+  s.secondsLeft = 1;
+  const expired = tick(s);
+  ok(expired.expired && s.secondsLeft === 300 && s.notices === 1,
+    'timer expiry: noticed, five minutes returned');
+
+  const restored = restore(serialize(s));
+  ok(restored.step === s.step && restored.room === s.room, 'save/restore round-trips');
+  ok(restore('not json') === null, 'corrupt save rejected');
+}
+
+// ---- out-of-order play is refused, not crashed -------------------------------
+{
+  const s = newGame(); s.started = true;
+  ok(!submitLock(s, 'keypad', '1847').ok, 'keypad before its turn refused');
+  ok(!combine(s, 'candle', 'matches').ok, 'combine without items refused');
+  ok(!chooseEnding(s, 'take').ok, 'ending before the choice refused');
+  ok(actOnTarget(s, 'window').line.length > 0, 'scenery answers with flavour');
+}
+
+console.log(`PASS — ${checks} checks: 5 rooms, 21 steps, 5 locks, 18 items, `
+  + '6 combines, 2 endings, full solution x2, wrong-code escalation, hints, timer, save.');

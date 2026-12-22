@@ -1,189 +1,172 @@
-// The Lumen Archive II - pure game engine: state, locks, wrong-code ledger,
-// alarm thresholds, combines, hints, modes, feats, endings. No DOM here.
-(function () {
-  const L = (typeof window !== 'undefined' ? (window.Lumen = window.Lumen || {}) : {});
-  const D = () => L.DATA;
-  const HINT_COST = [10, 25, 50];
+// The Lumen Archive — pure game logic, no DOM. The browser shell (main.js) and
+// the node test (test-logic.mjs) drive the exact same state machine, so the
+// solution the test plays is the solution a player plays.
+//
+// State: current room, index of the next puzzle step (0..21), inventory ids,
+// wrong-code notices, seconds left, hint tier shown for the current puzzle,
+// and the ending once chosen. Every action returns { ok, line, ... } where
+// `line` is the one short sentence the examine log shows.
 
-  function createState(modeId) {
-    return {
-      mode: modeId || 'story', room: 0, solved: {}, openLocks: {}, inventory: [],
-      ledger: [], attempts: {}, alarm: 0, score: 0, hintsUsed: 0, hintTier: {},
-      combinesDone: {}, feats: {}, codesFound: 0, seconds: 0, timeLeft: 1200,
-      dimmed: false, timerPenalised: false, patrolLock: null, finished: false,
-      ending: null, turn: 0, playerScores: [0, 0], wrongTotal: 0, inspected: {},
-      message: 'The archive door sealed at dawn. Read the dome plaque.',
-    };
-  }
+import { STEPS, COMBINES, ENDINGS, NOTICE_STAMPS, TIME_LIMIT_SECONDS, itemById } from './data.js';
 
-  function currentStep(state) {
-    return D().STEPS.find((s) => !state.solved[s.id]) || null;
-  }
-  function roomIndexOf(step) { return D().ROOMS.findIndex((r) => r.id === step.room); }
-  function hasItem(state, id) { return state.inventory.includes(id); }
-  function giveItem(state, id) { if (id && !hasItem(state, id)) state.inventory.push(id); }
-  function addScore(state, points) {
-    state.score += points;
-    if (state.mode === 'passplay') state.playerScores[state.turn] += points;
-  }
+export function newGame() {
+  return {
+    room: 'reading',
+    step: 0,               // next step to solve; STEPS.length means finished
+    inventory: [],
+    notices: 0,            // wrong codes, remembered by the archive
+    secondsLeft: TIME_LIMIT_SECONDS,
+    hintTier: 0,           // 0 = none shown yet for this puzzle, up to 3
+    ending: null,
+    started: false,
+  };
+}
 
-  function awardFeats(state) {
-    const solved = Object.keys(state.solved).length;
-    const locks = Object.keys(state.openLocks).length;
-    const items = state.inventory.length;
-    const room = currentStep(state) ? roomIndexOf(currentStep(state)) : 5;
-    const checks = [
-      solved >= 1, locks >= 1, !!state.openLocks.lock0, !!state.openLocks.lock1, !!state.openLocks.lock2, !!state.openLocks.lock3,
-      !!state.openLocks.lock4, !!state.openLocks.lock5, !!state.openLocks.lock6, !!state.openLocks.lock7,
-      Object.keys(state.combinesDone).length >= 1, room >= 1, room >= 2, room >= 3, room >= 4, room >= 5,
-      solved >= 10, solved >= 20, solved >= 30, solved >= 36, locks >= 5, locks >= 12, locks >= 24,
-      items >= 5, items >= 12, items >= 20, Object.keys(state.combinesDone).length >= 10,
-      state.wrongTotal === 0 && solved >= 6, state.wrongTotal >= 5,
-      state.hintsUsed === 0 && room >= 1, state.finished && state.seconds < 600, state.finished,
-    ];
-    checks.forEach((ok, i) => { if (ok) state.feats['feat' + i] = true; });
-  }
+export const currentStep = (s) => STEPS[s.step] ?? null;
+export const progress = (s) => Math.min(s.step, STEPS.length);
+export const noticeStamp = (s) =>
+  s.notices === 0 ? '' : NOTICE_STAMPS[Math.min(s.notices - 1, NOTICE_STAMPS.length - 1)];
 
-  // Alarm thresholds: 3 dims the lights, 6 burns 2:00 off the clock,
-  // 9 sends the Archivist on patrol to re-lock your last opened lock.
-  function applyAlarmThresholds(state) {
-    const events = [];
-    if (state.alarm >= 3 && !state.dimmed) {
-      state.dimmed = true;
-      events.push('ALARM 3: the room lights dim. Clues are harder to read.');
+function grant(s, ids = []) {
+  for (const id of ids) if (!s.inventory.includes(id)) s.inventory.push(id);
+}
+
+function completeStep(s, step) {
+  grant(s, step.grants);
+  s.step += 1;
+  s.hintTier = 0;
+  if (step.opens) s.room = step.opens;
+  return { ok: true, line: step.done, solved: step.id, room: s.room };
+}
+
+function wrongCode(s, what) {
+  s.notices += 1;
+  // The archive answers a wrong code with time: thirty seconds, gone.
+  s.secondsLeft = Math.max(0, s.secondsLeft - 30);
+  return { ok: false, wrong: true, notices: s.notices, stamp: noticeStamp(s),
+           line: `${what} — and somewhere, a lamp flickers. ${noticeStamp(s)}.` };
+}
+
+const notYet = (line) => ({ ok: false, line });
+
+// Examine / search / use-on-target steps, addressed by hotspot target id.
+export function actOnTarget(s, target, selectedItem = null) {
+  const step = currentStep(s);
+  if (!step) return notYet('The archive is quiet. You are already out.');
+  if (step.room !== s.room || step.target !== target) {
+    return notYet(flavourFor(target));
+  }
+  if (step.kind === 'examine' || step.kind === 'search') return completeStep(s, step);
+  if (step.kind === 'use') {
+    if (selectedItem !== step.item) {
+      return notYet(`It wants the ${itemById(step.item).name.toLowerCase()}.`);
     }
-    if (state.alarm >= 6 && !state.timerPenalised) {
-      state.timerPenalised = true;
-      state.timeLeft = Math.max(0, state.timeLeft - 120);
-      state.seconds += 120;
-      events.push('ALARM 6: the Archivist burns 2:00 off your clock.');
-    }
-    if (state.alarm >= 9 && !state.patrolLock) {
-      const opened = Object.keys(state.openLocks);
-      if (opened.length) {
-        state.patrolLock = opened[opened.length - 1];
-        delete state.openLocks[state.patrolLock];
-        const lock = D().LOCKS.find((l) => l.id === state.patrolLock);
-        events.push('ALARM 9: Archivist patrol re-locks ' + lock.name + '. Re-enter its code to proceed.');
-      }
-    }
-    return events;
+    return completeStep(s, step);
   }
+  if (step.kind === 'lock' || step.kind === 'choice') {
+    return { ok: false, openLock: step.lock ?? 'choice', line: step.objective };
+  }
+  return notYet(flavourFor(target));
+}
 
-  function logWrongCode(state, lock, entered) {
-    state.attempts[lock.id] = (state.attempts[lock.id] || 0) + 1;
-    state.wrongTotal += 1;
-    const rise = state.mode === 'hardcore' ? 2 : 1;
-    state.alarm += rise;
-    addScore(state, -15);
-    const line = 'code ' + entered + ' rejected at ' + lock.name + ' — attempt ' + state.attempts[lock.id] + ' · alarm ' + state.alarm;
-    state.ledger.push(line);
-    const events = applyAlarmThresholds(state);
-    state.message = line + (events.length ? ' ' + events.join(' ') : '');
-    awardFeats(state);
-    return { ok: false, line, events };
+// Inventory combine: two item ids, either order.
+export function combine(s, a, b) {
+  const recipe = COMBINES.find((c) => (c.a === a && c.b === b) || (c.a === b && c.b === a));
+  if (!recipe) return notYet('Those two have nothing to say to each other.');
+  if (!s.inventory.includes(a) || !s.inventory.includes(b)) {
+    return notYet('You are not carrying both of those.');
   }
+  const step = currentStep(s);
+  if (!step || step.kind !== 'combine' || step.combine !== recipe.id) {
+    return notYet('Not yet. The room has an order to it.');
+  }
+  s.inventory = s.inventory.filter((id) => id !== a && id !== b);
+  s.inventory.push(recipe.makes);
+  const r = completeStep(s, step);
+  return { ...r, line: recipe.line, made: recipe.makes };
+}
 
-  function tryCombine(state, combineId) {
-    const recipe = D().COMBINES.find((c) => c.id === combineId);
-    if (!recipe) return { ok: false, why: 'no such recipe' };
-    if (!hasItem(state, recipe.a) || !hasItem(state, recipe.b)) return { ok: false, why: 'missing ingredient' };
-    // Ingredients are archive tools: kept, not consumed, so all 10 recipes stay reachable.
-    giveItem(state, recipe.c);
-    state.combinesDone[recipe.id] = true;
-    const name = (id) => D().ITEMS.find((i) => i.id === id).name;
-    state.message = 'Combined ' + name(recipe.a) + ' + ' + name(recipe.b) + ' -> ' + name(recipe.c) + ' (ingredients kept).';
-    awardFeats(state);
-    return { ok: true };
+// Lock submissions. `value` shape depends on the lock type:
+// keypad: "1847" · book-order: ["RED",...] · dial-safe: [11,47] ·
+// mirror-beam: 45 (degrees) · weight-balance: [1,2,4] (weights on the pan).
+export function submitLock(s, lockId, value) {
+  const step = currentStep(s);
+  if (!step || step.kind !== 'lock' || step.lock !== lockId) {
+    return notYet('That lock is not the one in front of you.');
   }
-  function tryAllCombines(state) {
-    let made = 0;
-    for (const c of D().COMBINES) if (!state.combinesDone[c.id] && tryCombine(state, c.id).ok) made++;
-    return made;
+  let right = false;
+  if (lockId === 'keypad') right = String(value) === step.answer;
+  else if (lockId === 'book-order') right = JSON.stringify(value) === JSON.stringify(step.answer);
+  else if (lockId === 'dial-safe') right = JSON.stringify(value) === JSON.stringify(step.answer);
+  else if (lockId === 'mirror-beam') {
+    if (!s.inventory.includes(step.item)) return notYet('The stand is empty. It wants a mirror.');
+    right = Number(value) === step.answer;
+  } else if (lockId === 'weight-balance') {
+    const total = (Array.isArray(value) ? value : []).reduce((n, w) => n + w, 0);
+    right = total === step.answer;
   }
+  if (!right) return wrongCode(s, 'Wrong');
+  return completeStep(s, step);
+}
 
-  function finishGame(state) {
-    state.finished = true;
-    if (state.alarm >= 9) state.ending = 'bargain';
-    else if (state.alarm < 3 && state.hintsUsed < 5) state.ending = 'dawn';
-    else if (state.inventory.length >= 12) state.ending = 'keeper';
-    else state.ending = 'dim';
-    addScore(state, Math.max(0, 600 - state.seconds) + state.inventory.length * 10);
-    awardFeats(state);
-  }
+// The final choice: 'take' the ledger or 'leave' it. Both are real endings.
+export function chooseEnding(s, choice) {
+  const step = currentStep(s);
+  if (!step || step.kind !== 'choice') return notYet('No choice is in front of you yet.');
+  const ending = choice === 'take' ? ENDINGS[0] : choice === 'leave' ? ENDINGS[1] : null;
+  if (!ending) return notYet('Take the ledger, or leave it. The dawn is waiting.');
+  s.ending = ending.id;
+  const r = completeStep(s, step);
+  return { ...r, ending: ending.id, line: ending.text };
+}
 
-  // Attempt the current step. answer is the widget value for lock steps.
-  function attemptStep(state, answer) {
-    if (state.finished) return { ok: false, why: 'finished' };
-    if (state.patrolLock) {
-      const lock = D().LOCKS.find((l) => l.id === state.patrolLock);
-      if (String(answer).toUpperCase() === lock.code.toUpperCase()) {
-        state.openLocks[lock.id] = true;
-        state.patrolLock = null;
-        state.message = 'Patrol lock ' + lock.name + ' re-opened. The Archivist moves on.';
-        return { ok: true, patrol: true };
-      }
-      return logWrongCode(state, lock, String(answer || '∅'));
-    }
-    const step = currentStep(state);
-    if (!step) return { ok: false, why: 'no step' };
-    if (step.needsItem && !hasItem(state, step.needsItem)) {
-      state.message = 'You need the ' + D().ITEMS.find((i) => i.id === step.needsItem).name + ' first.';
-      return { ok: false, why: 'needs item' };
-    }
-    if (step.lockId) {
-      const lock = D().LOCKS.find((l) => l.id === step.lockId);
-      if (String(answer || '').toUpperCase() !== lock.code.toUpperCase()) {
-        return logWrongCode(state, lock, String(answer || '∅'));
-      }
-      state.openLocks[lock.id] = true;
-      state.codesFound += 1;
-    }
-    if (step.combineId) {
-      const r = tryCombine(state, step.combineId);
-      if (!r.ok) { state.message = 'Combine failed: ' + r.why + '. Find both ingredients first.'; return r; }
-    }
-    state.solved[step.id] = true;
-    giveItem(state, step.gives);
-    addScore(state, 100);
-    const next = currentStep(state);
-    state.room = next ? roomIndexOf(next) : 5;
-    state.message = 'Solved: ' + step.title + (step.gives ? ' — got ' + D().ITEMS.find((i) => i.id === step.gives).name : '') + '.';
-    if (state.mode === 'passplay') state.turn = 1 - state.turn;
-    if (!next) finishGame(state);
-    awardFeats(state);
-    return { ok: true, step };
-  }
+// Tiered hints: each press of the hint button goes one tier deeper (max 3).
+export function nextHint(s) {
+  const step = currentStep(s);
+  if (!step) return { tier: 0, text: 'You are out. The hints are resting.' };
+  s.hintTier = Math.min(3, s.hintTier + 1);
+  return { tier: s.hintTier, text: step.hints[s.hintTier - 1] };
+}
 
-  function useHint(state) {
-    if (state.mode === 'hardcore') { state.message = 'Hardcore: no hints. The archive keeps its secrets.'; return null; }
-    const step = currentStep(state);
-    if (!step) return null;
-    const tier = Math.min(2, state.hintTier[step.id] || 0);
-    state.hintTier[step.id] = tier + 1;
-    state.hintsUsed += 1;
-    addScore(state, -HINT_COST[tier]);
-    state.message = 'Hint tier ' + (tier + 1) + '/3 (-' + HINT_COST[tier] + '): ' + step.hints[tier];
-    return { tier: tier + 1, text: step.hints[tier], cost: HINT_COST[tier] };
-  }
+// One second of storm. At zero the archive does not end you — it notices you,
+// hard, and gives back five minutes at the price of another stamp.
+export function tick(s) {
+  if (s.ending || !s.started) return { expired: false };
+  s.secondsLeft -= 1;
+  if (s.secondsLeft > 0) return { expired: false };
+  s.notices += 1;
+  s.secondsLeft = 5 * 60;
+  return { expired: true, stamp: noticeStamp(s),
+           line: `The storm takes the last of the light — then relents. ${noticeStamp(s)}.` };
+}
 
-  function tick(state, dtSeconds) {
-    if (state.finished) return;
-    state.seconds += dtSeconds;
-    if (state.mode === 'timed') {
-      state.timeLeft = Math.max(0, state.timeLeft - dtSeconds);
-      if (state.timeLeft <= 0) { state.finished = true; state.ending = 'dim'; state.message = 'Time. The archive seals itself in shadow.'; }
-    }
-  }
+export function serialize(s) { return JSON.stringify(s); }
+export function restore(json) {
+  try {
+    const s = JSON.parse(json);
+    if (typeof s.step !== 'number' || !Array.isArray(s.inventory)) return null;
+    return { ...newGame(), ...s };
+  } catch { return null; }
+}
 
-  function inspectHotspot(state, hotspotId) {
-    const h = D().HOTSPOTS.find((x) => x.id === hotspotId);
-    if (!h) return null;
-    state.inspected[h.id] = true;
-    state.message = h.name + ': ' + h.desc;
-    return h;
-  }
-
-  L.ENGINE = { createState, currentStep, attemptStep, tryCombine, tryAllCombines, useHint, tick, inspectHotspot, applyAlarmThresholds, HINT_COST };
-  if (typeof module !== 'undefined' && module.exports) module.exports = L.ENGINE;
-})();
+// Quiet scenery lines for hotspots that are not the current puzzle.
+const FLAVOUR = {
+  plaque: '“FIRST LIT · 1847.” Brass, polished by a century of thumbs.',
+  desk: 'Ink, blotters, a due-date stamp set to a date that has not happened.',
+  cabinet: 'Glass and brass. Whatever was kept here, it was kept kindly.',
+  keypad: 'Four brass keys, worn bright. It wants a year, most likely.',
+  window: 'Storm over the harbour. The lighthouse counts the seconds for you.',
+  painting: 'A reading room, painted from inside a reading room. The lamp in it is lit.',
+  books: 'RED, GOLD, TEAL, VIOLET — four spines brighter than their neighbours.',
+  catalogue: 'Card drawers, each label in the same careful hand.',
+  gate: 'A silver gate between the stacks. It hums very faintly.',
+  'clock-case': 'Pendulums at rest, like held notes.',
+  'great-clock': 'Stopped at 11:47. So are all the others. So, perhaps, are you.',
+  safe: 'A dial safe with two brass dials: hour, and minute.',
+  'writing-slope': 'Paper, sealing wax, and a cloth folded with intent.',
+  'mirror-stand': 'A stand, a brass eye on the far wall, and lamplight between.',
+  scale: 'A ledger on one pan. Weights of 1, 2 and 4 beside the other.',
+  'twin-door': 'Two keyholes, a hand apart. Brass and silver.',
+  ledger: 'The great ledger. Every reader who ever stayed too late is in it.',
+};
+export const flavourFor = (target) => FLAVOUR[target] ?? 'Dust, lamplight, and the smell of old paper.';

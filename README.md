@@ -1,56 +1,44 @@
-# The Lumen Archive II — 6 rooms, 36 puzzle steps, 24 locks, 8 lock types, 28 items, 10 combines, 48 hotspots, 4 modes, 4 endings; every wrong code raises the alarm
+# The Lumen Archive — A Reading-Room Mystery
 
 [![make.fun](https://make.fun/badge/best-escape-room-game-20261221-1600.svg)](https://make.fun/c/best-escape-room-game-20261221-1600)
 [![rank](https://make.fun/badge/best-escape-room-game-20261221-1600/errnex/lumen-archive-escape/rank.svg)](https://make.fun/c/best-escape-room-game-20261221-1600)
 [![reward](https://make.fun/badge/best-escape-room-game-20261221-1600/errnex/lumen-archive-escape/reward.svg)](https://make.fun/c/best-escape-room-game-20261221-1600)
 
-A complete browser escape room in a light-archive / observatory library. The
-archive door sealed at dawn; work through six rooms, light the great lantern,
-and get out before the Archivist's patrol catches up with your mistakes.
+You stayed too late in the archive, and the archive noticed. A storm has the
+harbour, the reading-room door has locked itself politely, and one lamp is
+still burning. Read your way out: five lamp-lit rooms, twenty-one linked
+puzzles, and a great ledger at the end that knows your name.
 
-## Counted mechanics (all verified by `node test-logic.mjs`, 34 checks)
+Every lock is a different kind of reading. A brass keypad wants the year on
+the plaque. Four bright spines — RED, GOLD, TEAL, VIOLET — hide a shelf. A
+dial safe wants the minute every clock stopped at. A polished mirror aims
+lamplight into a brass eye. A scale wants the ledger's weight in 1s, 2s and
+4s. Along the way you carry eighteen things and combine six of them: light a
+candle, mend a torn page, oil a crank, polish a mirror, build a star lens,
+bind twin keys. Wrong codes are not free — the lamps flicker, a stamp appears
+("the archive notices"), and thirty seconds of your twenty minutes burn away.
+At the last door you choose: take the ledger into the dawn, or leave the
+archive its secret. Both endings are true.
 
-- 6 rooms, each with its own palette and SVG scene
-- 36 puzzle steps in a dependency chain (6 per room)
-- 24 locks across 8 lock types: keypad, dial, symbol rotor, lever tumbler,
-  mirror slide, cipher wheel, weight balance, light-beam alignment
-- 28 inventory items and 10 combine recipes (A + B -> C, visible combine strip)
-- 48 inspectable hotspots with one-line descriptions
-- Wrong-code ledger: every rejected code is logged on screen with its attempt
-  count; the alarm meter rises per wrong code and triggers consequences at
-  thresholds — alarm 3 dims the room lights, alarm 6 burns 2:00 off the
-  clock, alarm 9 sends the Archivist on patrol to re-lock your last lock
-- 4 modes: Story, Timed (20:00 countdown), Hardcore (no hints, alarm x2),
-  Pass-and-Play (2 players alternate turns, per-player score)
-- Tiered hints: 3 tiers per puzzle step (nudge, method, answer), hint use
-  costs score (-10 / -25 / -50)
-- 4 endings with distinct end cards and unlock conditions (time, alarm,
-  hints, items carried)
-- 32 feats/achievements tracked and shown
-- On-screen puzzle link map (36 nodes, dependency edges, solved state coloured)
-- HUD: room x/6, puzzles x/36, locks x/24, codes found, alarm meter, timer,
-  score, mode, inventory strip, hint/map/feats buttons, ledger feed
-- Save/resume via localStorage, restart, WebAudio beeps, keyboard support
-  (digits, Enter, H for hint, M for map), no external assets
+## How to play
 
-## Play
+- Click a hotspot to examine or search it. The objective line at the top
+  always says what the room wants next.
+- Click an inventory item to select it, then click where it belongs — or
+  click a second item to combine the two.
+- Locks open a panel: type the keypad code, pull the books in order, set the
+  dials, tilt the mirror, load the scale.
+- `H` or the Hint button gives a hint; each puzzle has three, less shy each
+  time. `Tab` + `Enter` plays by keyboard, `Esc` pauses.
+- You have 20:00 of light. Progress saves automatically in your browser.
 
-```sh
+## Run it
+
+```
 node serve.ts        # then open http://localhost:8080
+node test-logic.mjs  # counts + full solution + both endings, asserted
 ```
 
-Or open `game/index.html` in a desktop browser. Screenshot presets used for
-`screenshots/` are `?shot=cover`, `?shot=map`, `?shot=ledger`, `?shot=hints`
-(real engine play, deterministic).
-
-## Hand in / verify
-
-```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts   # copies game/ + screenshots/, writes dossier.json
-node test-logic.mjs                                   # counts, solution path, alarm, determinism
-```
-
-Source is split by job: `game/src/data.js` (world data), `game/src/engine.js`
-(pure logic: locks, ledger, alarm, combines, hints, modes, feats, endings),
-`game/src/render.js` (HUD, scenes, widgets, map), `game/src/main.js` (input,
-sound, save, screenshot presets). MIT licensed.
+Plain static files under `game/` — canvas, no libraries, no network. The
+rules live in `game/src/engine.js`, the counted content in
+`game/src/data.js`, the hand-drawn rooms in `game/src/art.js`.
